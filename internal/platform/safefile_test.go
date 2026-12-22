@@ -38,10 +38,8 @@ func TestReadFileNoFollowRefusesASymlink(t *testing.T) {
 	}
 }
 
-// The FIFO case is the one that used to hang: open(2) on a FIFO with no
-// writer blocks until one appears, which for an attacker's FIFO is never.
-// The read runs in a goroutine so a regression shows up as a test failure
-// with a message.
+// open(2) on a FIFO without a writer blocks, so the read runs in a goroutine and a
+// hang becomes a test failure.
 func TestReadFileNoFollowDoesNotBlockOnAFIFO(t *testing.T) {
 	p := filepath.Join(t.TempDir(), "fifo")
 	if err := syscall.Mkfifo(p, 0o600); err != nil {

@@ -30,19 +30,17 @@ listed with what each should be detected as in `truth.json`:
 | S5 | One client bulk-downloading every export | a register-then-export probe against the wiki |
 | S6 | Anti-forensics: history to /dev/null, wtmp emptied, a backdated file, a modified package file | covering tracks |
 
-The traces are inert. Log lines are written with `logger` exactly as sshd
-writes them; the cron file's name has a dot, which cron ignores; the unit is
-never enabled; the preloaded library is an ordinary system one; the setuid
-file is a copy of `/bin/true`; the extra UID 0 account is locked with no
-shell. What is measured is whether each tool *finds the trace*, which does
-not need the attack to have worked.
+The traces are inert. Log lines are written with `logger` in the form sshd
+uses. The cron file's name has a dot, so cron ignores it, and the unit is never
+enabled. The preloaded library is an ordinary system one, the setuid file is a
+copy of `/bin/true`, and the extra UID 0 account is locked and has no shell.
+The experiment measures only whether each tool finds the trace.
 
 Every tool runs on the clean VM (false positives) and on the seeded one
 (detection). rkhunter's file-property baseline is recorded on the clean VM
-first, as it is meant to be. UAC is a collector and makes no judgement; it
-is in the comparison for time, output size and footprint.
+first. UAC only collects, so it is compared on time, output size and footprint.
 
-**Footprint** is the set of host files whose content or inode changed while
+The footprint is the set of host files whose content or inode changed while
 a tool ran, from `find -newer/-cnewer` against a marker, minus the system's
 own logging and timers (the `NOISE` list in `score.py`, which prints what it
 excluded).
@@ -70,12 +68,13 @@ and counts how many the evidence answers.
 `score2.py` scores them. In 7 and 8 the elements are fixed in `truth2.json`,
 and a tool finds one when a line it printed after the attack, and did not
 print on the clean host, names it. Every alarm on the clean host counts
-against the tool that raised it. Some elements have no Hostveil rule, and
-stay in the table as misses.
+against the tool that raised it. Elements that triage has no rule for are
+counted as misses.
 
 ## Measured results
 
 `measurements/2026-12-20-summary.{json,md}` holds experiments 1 and 2, and
-`measurements/2026-12-20-summary2.json` experiments 3 to 8, all with Hostveil v3.41.1, the last release that included triage.
+`measurements/2026-12-20-summary2.json` experiments 3 to 8. All of them ran with Hostveil v3.41.1, the last release that
+included triage.
 `2026-12-20-first-run.json` holds experiments 7 and 8 before the two reporting
-fixes they led to. `measurements/2026-10-25-summary.{json,md}` is the older run, scored by `score.py` against `truth.json`.
+fixes they led to. `2026-10-25-summary.{json,md}` is an earlier run.

@@ -43,12 +43,11 @@ type Options struct {
 }
 
 // maxFileCopy bounds one copied file. A log larger than this is recorded
-// with an error: a partial log presented as a whole
-// one would be worse than a missing one.
+// with an error, because a cut log would look complete.
 const maxFileCopy = 512 << 20
 
 // maxWalk bounds how many entries one filesystem walk visits, so a media
-// library under /home cannot turn a triage into an hour.
+// library under /home does not hold up the collection.
 const maxWalk = 400000
 
 // commandTimeout bounds one command. Package verification reads every
@@ -80,7 +79,7 @@ func Collect(ctx context.Context, opts Options) (*Manifest, error) {
 		return nil, err
 	}
 	if entries, err := os.ReadDir(out); err == nil && len(entries) > 0 {
-		return nil, fmt.Errorf("%s already exists and is not empty; a bundle is never written over another", out)
+		return nil, fmt.Errorf("%s already exists and is not empty; choose another directory", out)
 	}
 	if err := os.MkdirAll(filepath.Join(out, "artifacts"), 0o700); err != nil {
 		return nil, err
@@ -89,7 +88,7 @@ func Collect(ctx context.Context, opts Options) (*Manifest, error) {
 	start := opts.Now().UTC()
 	c := &collector{opts: opts, out: out, since: start.Add(-opts.Since)}
 
-	// Phase 1: volatile. What is running and connected now, and who is on.
+	// Phase 1: running processes, connections and logged-in users.
 	c.command(ctx, 1, "uname", "uname", "-a")
 	c.psAt = opts.Now()
 	c.command(ctx, 1, "ps", "ps", "-eo", "pid=,ppid=,user:32=,etimes=,args=")
@@ -107,8 +106,8 @@ func Collect(ctx context.Context, opts Options) (*Manifest, error) {
 	runtime := c.containerRuntime(ctx)
 	containers := c.collectContainersVolatile(ctx, runtime)
 
-	// Phase 2: persistence. What makes something survive a reboot, and
-	// whether the system's own files are still the ones it installed.
+	// Phase 2: files that start programs at boot or login, and whether
+	// installed files still match their packages.
 	c.files(2, "passwd", "/etc/passwd")
 	c.files(2, "group", "/etc/group")
 	c.shadowSummary(2)
@@ -130,10 +129,8 @@ func Collect(ctx context.Context, opts Options) (*Manifest, error) {
 	suid := c.walk(2, "suid", suidRoots, func(_ fileStat, m fs.FileMode) bool {
 		return m&fs.ModeSetuid != 0 && m.IsRegular()
 	})
-	// Owners are asked for the setuid files and for the recently changed
-	// start-up files: a package installing or upgrading a file leaves its
-	// archive's old mtime under a new ctime, which is otherwise exactly
-	// what backdating looks like.
+	// A package installing a file leaves its archive's old mtime under a new
+	// ctime, which looks like backdating. The owner tells the two apart.
 	var owned []string
 	for _, p := range recent {
 		if persistencePath(p) {
@@ -143,8 +140,7 @@ func Collect(ctx context.Context, opts Options) (*Manifest, error) {
 	c.packageOwners(ctx, 2, append(suid, owned...))
 	c.packageVerify(ctx, 2)
 
-	// Phase 3: logs. Copied as they are, rotated and compressed ones
-	// included, so the bundle holds the bytes and not a reading of them.
+	// Phase 3: logs, copied byte for byte, rotated and compressed ones included.
 	c.files(3, "auth-log", "/var/log/auth.log*", "/var/log/secure*")
 	c.files(3, "web-log", "/var/log/apache2/*access*.log*", "/var/log/apache2/access.log*",
 		"/var/log/nginx/*access*.log*", "/var/log/httpd/*access*",
@@ -181,15 +177,12 @@ func Collect(ctx context.Context, opts Options) (*Manifest, error) {
 	return m, nil
 }
 
-// recentRoots are where a change in the window is worth a timeline row:
-// configuration, installed programs, web roots, home directories, and the
-// world-writable places a dropped tool usually lands.
+// recentRoots are the directories whose recent changes go into the timeline.
 var recentRoots = []string{"/etc", "/usr/bin", "/usr/sbin", "/usr/local", "/opt", "/var/www", "/srv",
 	"/root", "/home", "/tmp", "/var/tmp", "/dev/shm", "/var/spool/cron"}
 
 // suidRoots are walked for setuid files. Container and snap image stores
-// are left out: they hold other systems' binaries, each legitimately setuid
-// inside its own image.
+// are left out, because their setuid files belong to the images.
 var suidRoots = []string{"/usr", "/bin", "/sbin", "/opt", "/srv", "/home", "/root", "/tmp", "/var/tmp", "/dev/shm", "/var/www", "/var/spool"}
 
 var walkSkip = []string{"/proc", "/sys", "/var/lib/docker", "/var/lib/containerd", "/var/lib/containers", "/var/lib/snapd", "/snap"}
@@ -244,8 +237,8 @@ func (c *collector) command(ctx context.Context, phase int, name string, argv ..
 
 // procExe lists each process's executable as the kernel resolves it. A
 // binary deleted after it started reads "(deleted)", which ps cannot show.
-// For deleted or memfd executables, it also hashes the volatile /proc/<pid>/exe
-// bytes immediately before the process exits.
+// A deleted or memfd executable is also hashed through /proc/<pid>/exe, because
+// it is gone once the process exits.
 func (c *collector) procExe(phase int) {
 	a := Artifact{Name: "proc-exe", Path: c.next("proc-exe", "tsv"), Phase: phase, Kind: "procfs", Source: "/proc/*/exe"}
 	entries, err := os.ReadDir(c.host("/proc"))
@@ -333,8 +326,8 @@ func (c *collector) processAge(pid string, uptime time.Duration) (time.Duration,
 	return uptime - time.Duration(ticks)*10*time.Millisecond, true
 }
 
-// procLDPreload scans /proc/<pid>/environ strictly for LD_PRELOAD= entries.
-// No other environment variables are copied so secrets are never written to the bundle.
+// procLDPreload copies only LD_PRELOAD from each process's environment. Other
+// variables may hold secrets.
 func (c *collector) procLDPreload(phase int) {
 	entries, err := os.ReadDir(c.host("/proc"))
 	if err != nil {
@@ -385,8 +378,8 @@ func hashFileLimited(path string, limit int64) (string, int64, error) {
 }
 
 // sysModules records loadable kernel modules visible under /sys/module/*/initstate.
-// Comparing this against lsmod (/proc/modules) reveals LKM rootkits that unlink
-// themselves from /proc/modules while remaining registered in sysfs.
+// A rootkit that removes itself from /proc/modules, which lsmod reads, can still
+// be listed there.
 func (c *collector) sysModules(phase int) {
 	a := Artifact{Name: "sys-modules", Path: c.next("sys-modules", "tsv"), Phase: phase, Kind: "sysfs", Source: "/sys/module/*/initstate"}
 	entries, err := os.ReadDir(c.host("/sys/module"))
@@ -472,8 +465,8 @@ func (c *collector) homeGlobs(rels ...string) []string {
 	return out
 }
 
-// homeLinks records where each account's shell history points. Linking it
-// to /dev/null is how a history is kept from being written at all.
+// homeLinks records where each account's shell history points. A link to
+// /dev/null means no history is written.
 func (c *collector) homeLinks(phase int) {
 	a := Artifact{Name: "history-links", Path: c.next("history-links", "tsv"), Phase: phase, Kind: "walk"}
 	var b strings.Builder
@@ -495,8 +488,7 @@ func (c *collector) homeLinks(phase int) {
 }
 
 // shadowSummary records which accounts have a password, none, or a locked
-// one: never the hashes, which have no place in a bundle that may be
-// handed to someone else.
+// one. The hashes are left out, because a bundle may be handed to someone else.
 func (c *collector) shadowSummary(phase int) {
 	a := Artifact{Name: "shadow-summary", Path: c.next("shadow-summary", "tsv"), Phase: phase, Kind: "derived", Source: "/etc/shadow"}
 	b, err := os.ReadFile(c.host("/etc/shadow"))
@@ -621,9 +613,7 @@ func (c *collector) stat(phase int, name string, paths ...string) {
 	c.record(a, []byte(b.String()))
 }
 
-// packageOwners asks the package manager who owns each setuid file. One
-// that no package installed is the classic leftover of a privilege
-// escalation.
+// packageOwners asks the package manager which package owns each setuid file.
 func (c *collector) packageOwners(ctx context.Context, phase int, paths []string) {
 	tool := []string{"dpkg", "-S"}
 	if !platform.Has(c.opts.Runner, "dpkg") && platform.Has(c.opts.Runner, "rpm") {

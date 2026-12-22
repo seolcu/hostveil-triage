@@ -228,7 +228,7 @@ func cmdCollect(ctx context.Context, args []string) int {
 	}
 	if sameFilesystem(out, "/") {
 		fmt.Fprintln(os.Stderr, "hostveil: note: the bundle is being written to the filesystem under examination. "+
-			"That is fine for a first look; for evidence you may need to show someone, write it to another disk with --out.")
+			"That is fine for a first look. If you may need to show the evidence to someone, write it to another disk with --out.")
 	}
 
 	// Collection runs commands that read the whole system, so they get
@@ -267,7 +267,7 @@ func cmdCollect(ctx context.Context, args []string) int {
 	}
 	fmt.Printf("\nRead %s/report.md for the evidence behind each.\n", out)
 	fmt.Printf("Manifest SHA-256: %s\n", seal)
-	fmt.Println("Write that hash down somewhere this host cannot reach: it is what proves later that the bundle was not changed.")
+	fmt.Println("Write that hash down somewhere this host cannot reach. You need it later to show that the bundle was not changed.")
 	return compromiseCode(res)
 }
 
@@ -342,7 +342,7 @@ func cmdSeal(ctx context.Context, args []string) int {
 		fmt.Printf("Timestamped %s by %s\n", info.GenTimeUTC.Format(time.RFC3339), info.Signer)
 	}
 	fmt.Printf("Manifest SHA-256: %s\n", v.Seal)
-	fmt.Println("Compare it with the hash printed when the bundle was collected: sealing proves nothing about changes made before it.")
+	fmt.Println("Compare it with the hash printed when the bundle was collected. Sealing does not detect changes made before it.")
 	return 0
 }
 

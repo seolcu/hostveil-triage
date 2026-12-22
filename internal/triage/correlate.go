@@ -9,8 +9,8 @@ import (
 	"time"
 )
 
-// AttackChain groups multiple indicators that share an actor (source IP),
-// compromised account, or container into one cross-artifact narrative.
+// AttackChain groups the indicators that share a source IP, an account or a
+// container.
 type AttackChain struct {
 	EntityType string    `json:"entity_type"` // "ip", "account", "container"
 	Entity     string    `json:"entity"`
@@ -28,8 +28,8 @@ var (
 	containerRe = regexp.MustCompile(`^Container ([A-Za-z0-9_.-]+)\b`)
 )
 
-// correlate links indicators that share a source IP, non-root account, or
-// container name across artifacts, surfacing multi-stage attack chains.
+// correlate groups indicators that share a source IP, a non-root account or a
+// container name.
 func (an *analysis) correlate() {
 	knownUsers := map[string]bool{}
 	if _, passwd, ok := an.b.one("passwd"); ok {
@@ -128,8 +128,7 @@ func (an *analysis) correlate() {
 	}
 
 	for _, bk := range buckets {
-		// Require at least 2 distinct indicator types so a single isolated
-		// alert is never duplicated as a "chain".
+		// One kind of indicator alone is not a chain.
 		if len(bk.ids) < 2 {
 			continue
 		}

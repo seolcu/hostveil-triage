@@ -1,7 +1,5 @@
 #!/usr/bin/env bash
-# Base testbed: a distribution-default Ubuntu web server. Nothing here is
-# hardened or weakened intentionally; the goal is to measure what a stock
-# install records.
+# Base testbed: an Ubuntu web server with the distribution's default settings.
 set -Eeuo pipefail
 export DEBIAN_FRONTEND=noninteractive
 # The host this was built on reached the internet through a proxy recorded

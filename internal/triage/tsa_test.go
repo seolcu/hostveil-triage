@@ -209,8 +209,8 @@ func TestTimestampRefusesAnotherRequestsAnswer(t *testing.T) {
 	}
 }
 
-// v3.41.0 compared the token's hash with the manifest and stopped there, so
-// anyone who could rewrite the manifest could also write a token for it.
+// Anyone who can rewrite the manifest can also write a token holding its hash, so
+// the authority's signature has to be checked.
 func TestForgedTimestampsAreRefused(t *testing.T) {
 	good := newTestTSA(t, x509.ExtKeyUsageTimeStamping)
 	stranger := newTestTSA(t, x509.ExtKeyUsageTimeStamping)

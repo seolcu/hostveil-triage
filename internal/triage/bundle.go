@@ -80,7 +80,7 @@ type readinessRow struct{ ID, Title, Description string }
 
 // readiness records what the installed Hostveil's forensic-readiness check
 // says about the live host, so the gaps it implies can be derived from the
-// bundle later. A check that failed or covered part of its ground leaves an
+// bundle later. A check that failed or was incomplete leaves an
 // error on the artifact, which gaps reports.
 func readiness(ctx context.Context, opts Options, m *Manifest) {
 	a := Artifact{Name: "readiness", Path: "artifacts/readiness.json", Phase: 3, Kind: "derived",
@@ -184,11 +184,11 @@ func Report(res *Result, m *Manifest) string {
 		m.StartedUTC.Format(time.RFC3339), m.FinishedUTC.Format(time.RFC3339), m.Operator, m.Since.Format("2006-01-02"))
 	switch {
 	case c[Compromise] > 0:
-		fmt.Fprintf(&b, "**%d sign(s) of compromise.** Treat this host as compromised until each one below is explained. Do not reboot it or clean it up yet: keep this bundle, copy it off the host, and only then act.\n\n", c[Compromise])
+		fmt.Fprintf(&b, "**%d sign(s) of compromise.** Treat this host as compromised until each one below is explained. Copy this bundle off the host before you reboot it or clean anything up.\n\n", c[Compromise])
 	case c[Suspicious] > 0:
-		fmt.Fprintf(&b, "**No sign of compromise, %d thing(s) to confirm.** Each suspicious item below is something a normal host also does; check that each matches something you did.\n\n", c[Suspicious])
+		fmt.Fprintf(&b, "**No sign of compromise, %d thing(s) to confirm.** A normal host can also do each of these, so check that they match something you did.\n\n", c[Suspicious])
 	default:
-		b.WriteString("**No sign of compromise in what this host recorded.** That is a statement about the evidence and carries no guarantee; see the gaps below for what it could not see.\n\n")
+		b.WriteString("**No sign of compromise in what this host recorded.** This does not prove the host is clean. The questions the evidence cannot answer are listed below.\n\n")
 	}
 	fmt.Fprintf(&b, "| Verdict | Count |\n|---|---|\n| compromise | %d |\n| suspicious | %d |\n| attempt | %d |\n\n", c[Compromise], c[Suspicious], c[Attempt])
 
@@ -244,7 +244,7 @@ func Report(res *Result, m *Manifest) string {
 	}
 	b.WriteString("## Chain of custody\n\n")
 	fmt.Fprintf(&b, "Every file in this bundle is listed in `manifest.json` with its SHA-256, the command or path it came from, and when it was collected. "+
-		"Re-check it with `hostveil triage verify <this directory>`, and compare the manifest's own SHA-256 with the one recorded when it was collected.\n")
+		"Check it again with `hostveil triage verify <this directory>`, and compare the manifest's own SHA-256 with the one recorded when it was collected.\n")
 	var failed []string
 	for _, a := range m.Artifacts {
 		if a.Error != "" && a.Kind != "command" {

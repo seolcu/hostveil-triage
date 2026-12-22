@@ -1,36 +1,19 @@
-// Package triage answers the question the rest of Hostveil cannot: has this
-// host already been broken into?
+// Package triage collects evidence from a live Linux host and reports whether it
+// shows a compromise. It writes one directory, the evidence bundle, and changes
+// nothing else. Everything it concludes is computed from the bundle, so the
+// analysis can be repeated on another machine.
 //
-// It is a live-response collector and a first-pass analyst in one, built
-// for an operator who is not an incident responder. It never changes the
-// host. It writes one directory, the evidence bundle, and everything it
-// concludes is computed from that bundle alone, so the same conclusions can
-// be re-derived later, on another machine, by someone who does not trust the
-// host or this run.
-//
-// # Order of collection
-//
-// Evidence is gathered in the order RFC 3227 calls the order of volatility:
-// what disappears first is read first. Running processes and sockets, then
-// the files that make something survive a reboot, then the logs. Each
+// Evidence is collected in the order it would disappear (RFC 3227): processes
+// and sockets, then the files that start programs at boot, then logs. Each
 // artifact is hashed as it is written and recorded in manifest.json with the
-// command or path it came from, so the bundle carries its own chain of
-// custody; `hostveil triage verify` re-hashes it.
+// command or path it came from.
 //
-// # What it concludes
+// Every indicator has one of three verdicts. An attempt is an attack that left no
+// sign of success. Suspicious is something a normal host also does, for a person
+// to confirm. Compromise is something a healthy host does not do.
 //
-// Every indicator is one of three verdicts. An attempt is an attack that left
-// no sign of success: the thousands of scans and password guesses every
-// public server receives. Suspicious is something a normal host also does,
-// which a person should confirm. Compromise is something a healthy host does
-// not do. Keeping attempts apart from the rest is most of the value: the
-// question an operator has is not "was I attacked" (yes, constantly)
-// but "did any of it work".
-//
-// Alongside the indicators it reports evidence gaps; questions the bundle
-// cannot answer because the host never recorded what would answer them. Those
-// come from the forensic-readiness domain, which is how the two halves of
-// this work meet: readiness decides what triage will be able to see.
+// Gaps are the questions the bundle cannot answer because the host did not keep
+// the evidence. Most come from Hostveil's forensic-readiness check.
 package triage
 
 import (

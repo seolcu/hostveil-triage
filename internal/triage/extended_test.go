@@ -213,9 +213,8 @@ func TestDiffBaselineComparison(t *testing.T) {
 	}
 }
 
-// The mtime of /proc/<pid> is when it was first looked at, so an age taken
-// from it read 0 for a process nothing had looked at yet, and a hidden
-// process is one nothing had looked at.
+// The mtime of /proc/<pid> is the time it was first looked at, so it says nothing
+// about the age of a hidden process.
 func TestProcessAgeComesFromTheKernelsStartTime(t *testing.T) {
 	root := t.TempDir()
 	dir := filepath.Join(root, "proc", "42")

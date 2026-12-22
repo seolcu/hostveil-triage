@@ -4,7 +4,7 @@
 
 - Run `scripts/gate.sh` before every push.
 - Never collect from your own machine while testing. Use a container or `lab/lab.sh`.
-- Collection never changes the host. The bundle directory is the only thing it writes.
+- Collection writes the bundle directory and changes nothing else on the host.
 - Analysis reads the bundle and nothing else, so anyone can repeat it offline. Old bundles must keep working: do not rename manifest or artifact fields.
 - Evidence that could not be collected becomes an artifact error or a gap in the report. It must never read as "nothing found".
 - Reach the OS through `internal/platform`. Commands are argv lists, never a shell.

@@ -14,10 +14,9 @@ import (
 
 // --- userland rootkit cross-view & LD_PRELOAD env --------------------------
 
-// userlandRootkit checks two userland hiding/injection signals:
-//  1. proc-pids (age >= 2s from direct /proc enumeration) missing from ps output
-//     (typical of LD_PRELOAD readdir hooks such as libprocesshider).
-//  2. LD_PRELOAD= set inside any running process's /proc/<pid>/environ.
+// userlandRootkit looks for processes that /proc lists and ps does not, which is
+// what a preloaded library such as libprocesshider causes, and for LD_PRELOAD in
+// the environment of running processes.
 func (an *analysis) userlandRootkit() {
 	if pa, pText, okP := an.b.one("proc-pids"); okP {
 		if _, psText, okPS := an.b.one("ps"); okPS {
@@ -50,7 +49,7 @@ func (an *analysis) userlandRootkit() {
 						ID:       "process.hidden-pid",
 						Verdict:  Compromise,
 						Title:    "A running process in /proc is hidden from ps",
-						Detail:   fmt.Sprintf("Cross-view check found long-lived process(es) %s in /proc that do not appear in ps output. Userland rootkits using LD_PRELOAD readdir hooks hide processes from ps.", strings.Join(hidden, ", ")),
+						Detail:   fmt.Sprintf("Processes %s are in /proc but missing from the output of ps, though they were running before it started. A rootkit can hide processes from ps by preloading a library.", strings.Join(hidden, ", ")),
 						Evidence: ev,
 					})
 				}
@@ -82,7 +81,7 @@ func (an *analysis) userlandRootkit() {
 			}
 			detail := "Container images set LD_PRELOAD to load an allocator such as jemalloc, so a library under a system directory may be ordinary. Confirm that each one belongs to its program."
 			if verdict == Compromise {
-				detail = "At least one library is in a temporary, home or hidden directory, where installed software keeps none. Attackers preload a library to hook system calls, steal credentials, or hide processes."
+				detail = "At least one library is in a temporary, home or hidden directory, where installed software keeps none. Attackers preload a library to steal credentials or hide processes."
 			}
 			an.add(Indicator{
 				ID:       "process.ld-preload-env",
@@ -111,17 +110,15 @@ func hiddenLibrary(v string) bool {
 
 var (
 	ssUsersRe = regexp.MustCompile(`users:\(\("([^"]+)",pid=(\d+)`)
-	// Interactive shells and raw socket relays that should not hold an
-	// established TCP session to a remote host on a server.
+	// Shells and relays that have no reason to hold a remote TCP connection.
 	reverseShellProgs = map[string]bool{
 		"sh": true, "bash": true, "dash": true, "zsh": true, "ash": true,
 		"nc": true, "ncat": true, "netcat": true, "socat": true,
 	}
 )
 
-// network inspects ss -tunapH output for active reverse shells: a shell or
-// raw network relay holding an established TCP connection to a non-loopback
-// remote address.
+// network looks in the output of ss -tunapH for a shell or relay with an
+// established TCP connection to another host.
 func (an *analysis) network() {
 	a, text, ok := an.b.one("ss")
 	if !ok {
@@ -156,7 +153,7 @@ func (an *analysis) network() {
 			ID:      "network.reverse-shell",
 			Verdict: Compromise,
 			Title:   "A shell or network relay has an active remote TCP connection",
-			Detail:  fmt.Sprintf("Process %s (PID %s) holds an established TCP connection to %s. Shells do not open remote TCP sockets on a healthy server; reverse shells do.", prog, pid, peer),
+			Detail:  fmt.Sprintf("Process %s (PID %s) holds an established TCP connection to %s. A shell on a healthy server has no reason to hold a remote connection. A reverse shell, which gives an attacker a command line, does.", prog, pid, peer),
 			Evidence: []Evidence{{
 				Artifact: a.Path,
 				Line:     i + 1,
@@ -168,9 +165,8 @@ func (an *analysis) network() {
 
 // --- kernel taint ----------------------------------------------------------
 
-// kernel inspects /proc/sys/kernel/tainted, cross-views /sys/module against
-// lsmod for hidden loadable kernel modules, and inspects eBPF programs from
-// bpftool for syscall/kernel hooking probes.
+// kernel reads the kernel's taint flags, compares /sys/module with lsmod to find
+// hidden modules, and lists eBPF programs that hook the kernel.
 func (an *analysis) kernel() {
 	an.kernelTaint()
 	an.kernelModuleHidden()
@@ -215,7 +211,7 @@ func (an *analysis) kernelTaint() {
 		ID:       "kernel.tainted",
 		Verdict:  Suspicious,
 		Title:    "The kernel is tainted by an out-of-tree or unsigned module",
-		Detail:   fmt.Sprintf("/proc/sys/kernel/tainted is %d (%s). DKMS drivers (ZFS, WireGuard, VirtualBox, NVIDIA) set these bits legitimately; kernel rootkits also do. Confirm the modules in lsmod match drivers you installed.", val, strings.Join(reasons, ", ")),
+		Detail:   fmt.Sprintf("/proc/sys/kernel/tainted is %d (%s). Drivers built on this host, such as ZFS, VirtualBox and NVIDIA, cause this, and so do kernel rootkits. Check that the modules in lsmod match drivers you installed.", val, strings.Join(reasons, ", ")),
 		Evidence: ev,
 	})
 }
@@ -259,7 +255,7 @@ func (an *analysis) kernelModuleHidden() {
 		ID:       "kernel.module-hidden",
 		Verdict:  Compromise,
 		Title:    "A live kernel module in /sys/module is missing from lsmod",
-		Detail:   fmt.Sprintf("Cross-view check found live module(s) %s under /sys/module/*/initstate that do not appear in lsmod (/proc/modules). Loadable kernel module rootkits hide themselves from /proc/modules.", strings.Join(hidden, ", ")),
+		Detail:   fmt.Sprintf("Modules %s are loaded according to /sys/module but missing from lsmod. A kernel rootkit removes itself from that list to hide.", strings.Join(hidden, ", ")),
 		Evidence: ev,
 	})
 }
@@ -308,7 +304,7 @@ func (an *analysis) kernelEBPF() {
 		ID:       "kernel.ebpf-suspicious",
 		Verdict:  Suspicious,
 		Title:    "Kernel-hooking eBPF programs are loaded",
-		Detail:   fmt.Sprintf("bpftool reported %d eBPF program(s) of tracing/kprobe/lsm type. Observability agents (Falco, Cilium, bpftrace) use these hooks; eBPF rootkits also attach to syscalls and tracepoints. Verify each loaded program belongs to an installed agent.", len(ev)),
+		Detail:   fmt.Sprintf("bpftool reported %d eBPF program(s) of tracing/kprobe/lsm type. Monitoring tools such as Falco, Cilium and bpftrace load these, and so do eBPF rootkits. Check that each program belongs to a tool you installed.", len(ev)),
 		Evidence: ev,
 	})
 }
@@ -321,7 +317,7 @@ var (
 	sshdAuthKeysCmdRe = regexp.MustCompile(`(?i)^\s*AuthorizedKeysCommand\s+(.+)$`)
 	// A server-side script in a web root, and a script or hidden file in a
 	// temporary directory. Programs write sessions, caches and sockets to
-	// /tmp all the time, so other files there say nothing.
+	// /tmp all the time, so other files there are ignored.
 	containerLayerExec    = regexp.MustCompile(`(?i)/(?:var/www|srv|app|public|html|uploads?|files|media|storage|attachments?)/.*\.(?:php\d?|phtml|phar|jsp|aspx?|cgi)$`)
 	containerLayerScratch = regexp.MustCompile(`(?i)^/(?:tmp|var/tmp|dev/shm)/(?:.*/)?(?:\.[^/]+|[^/]+\.(?:sh|py|pl|rb|php\d?|elf|so))$`)
 )
@@ -339,7 +335,7 @@ func (an *analysis) persistenceExtended() {
 					ID:      "persistence.user-unit",
 					Verdict: Compromise,
 					Title:   "A user systemd unit runs a downloaded or hidden program",
-					Detail:  a.Source + " runs `" + strings.TrimSpace(m) + "`. User systemd units survive logouts when lingering is enabled and let a non-root account keep persistence.",
+					Detail:  a.Source + " runs `" + strings.TrimSpace(m) + "`. With lingering enabled, a user unit keeps running after logout and starts at boot without root.",
 					Evidence: []Evidence{{
 						Artifact: a.Path,
 						Line:     i + 1,
@@ -362,7 +358,7 @@ func (an *analysis) persistenceExtended() {
 					ID:      "persistence.shell-profile",
 					Verdict: Compromise,
 					Title:   "A shell startup file runs a downloaded or hidden command",
-					Detail:  a.Source + " contains `" + strings.TrimSpace(m) + "`. Commands placed in shell startup files run every time the account opens a shell.",
+					Detail:  a.Source + " contains `" + strings.TrimSpace(m) + "`. It runs every time the account opens a shell.",
 					Evidence: []Evidence{{
 						Artifact: a.Path,
 						Line:     i + 1,
@@ -376,7 +372,7 @@ func (an *analysis) persistenceExtended() {
 					ID:      "persistence.shell-profile",
 					Verdict: Compromise,
 					Title:   "A shell startup file sets LD_PRELOAD",
-					Detail:  a.Source + " exports LD_PRELOAD, forcing every command started from that shell to load an extra shared library.",
+					Detail:  a.Source + " sets LD_PRELOAD, so every command started from that shell loads an extra library.",
 					Evidence: []Evidence{{
 						Artifact: a.Path,
 						Line:     i + 1,
@@ -403,7 +399,7 @@ func (an *analysis) persistenceExtended() {
 					ID:      "persistence.ssh-forced-command",
 					Verdict: Compromise,
 					Title:   "An SSH authorized_keys entry runs a suspicious forced command",
-					Detail:  fmt.Sprintf("%s forces `command=%q` on login, which contains `%s`. Forced commands are used to restrict backup keys, and attackers also use them to trigger hidden payloads.", a.Source, m[1], strings.TrimSpace(bad)),
+					Detail:  fmt.Sprintf("%s forces `command=%q` on login, which contains `%s`. Forced commands normally limit what a backup key can do. Here the command runs a payload at each login.", a.Source, m[1], strings.TrimSpace(bad)),
 					Evidence: []Evidence{{
 						Artifact: a.Path,
 						Line:     i + 1,
@@ -427,7 +423,7 @@ func (an *analysis) persistenceExtended() {
 					ID:      "persistence.sshd-command",
 					Verdict: Compromise,
 					Title:   "An SSH daemon config runs an unusual AuthorizedKeysCommand",
-					Detail:  fmt.Sprintf("%s sets AuthorizedKeysCommand to %q. sshd executes this helper on every SSH authentication attempt; pointing it at a temporary path is a stealthy persistence technique.", a.Source, cmd),
+					Detail:  fmt.Sprintf("%s sets AuthorizedKeysCommand to %q. sshd runs this program at every login attempt, so an attacker can use it to run code or accept their own key.", a.Source, cmd),
 					Evidence: []Evidence{{
 						Artifact: a.Path,
 						Line:     i + 1,
@@ -463,7 +459,7 @@ func (an *analysis) containers() {
 				ID:       "container.script-in-layer",
 				Verdict:  Compromise,
 				Title:    "A server-side script was written into a running container's layer",
-				Detail:   fmt.Sprintf("Container %s has %d added or modified server-side script(s) in its writable layer. An image ships its scripts and keeps data in volumes; a PHP or JSP file that appears at runtime is how a webshell looks from outside.", cname, len(ev)),
+				Detail:   fmt.Sprintf("Container %s has %d added or modified server-side script(s) in its writable layer. An image already contains its scripts, so a PHP or JSP file that appears while it runs may be a webshell.", cname, len(ev)),
 				Count:    len(ev),
 				Evidence: ev,
 			})
@@ -474,7 +470,7 @@ func (an *analysis) containers() {
 				ID:       "container.script-in-scratch",
 				Verdict:  Suspicious,
 				Title:    "A script or hidden file was written to a container's temporary directory",
-				Detail:   fmt.Sprintf("Container %s has %d script(s) or hidden file(s) under /tmp, /var/tmp or /dev/shm in its writable layer. Some programs unpack helpers there; dropped tools land there too.", cname, len(ev)),
+				Detail:   fmt.Sprintf("Container %s has %d script(s) or hidden file(s) under /tmp, /var/tmp or /dev/shm in its writable layer. Some programs unpack helpers there, and intruders put tools there.", cname, len(ev)),
 				Count:    len(ev),
 				Evidence: ev,
 			})
@@ -533,7 +529,7 @@ func (an *analysis) containers() {
 						ID:      "container.host-access",
 						Verdict: Suspicious,
 						Title:   "A running container has broad host access",
-						Detail:  fmt.Sprintf("Container %s (%s) runs with %s. A container with host mounts and elevated privileges can read or modify the host directly; verify it is an administration tool you deployed.", ci.Name, ci.Image, strings.Join(risky, ", ")),
+						Detail:  fmt.Sprintf("Container %s (%s) runs with %s. A container with host mounts and elevated privileges can read or change the host. Check that it is an administration tool you deployed.", ci.Name, ci.Image, strings.Join(risky, ", ")),
 						Evidence: []Evidence{{
 							Artifact: a.Path,
 							Text:     fmt.Sprintf("%s (%s): %s", ci.Name, ci.Image, strings.Join(risky, ", ")),
