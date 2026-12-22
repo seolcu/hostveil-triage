@@ -10,11 +10,11 @@ HERE = os.path.dirname(os.path.abspath(__file__))
 IMAGES = [("Ubuntu 24.04", "docker.io/library/ubuntu:24.04", "dpkg"), ("Debian 12", "docker.io/library/debian:12", "dpkg"),
           ("Fedora 41", "registry.fedoraproject.org/fedora:41", "rpm"), ("Alpine 3.21", "docker.io/library/alpine:3.21", "apk")]
 SCRIPT = """export HOSTVEIL_NO_SUDO=1
-a=$(cut -d' ' -f1 /proc/uptime); /hv triage --out /b --json >/o.json 2>/dev/null; b=$(cut -d' ' -f1 /proc/uptime)
-/hv triage verify /b >/dev/null 2>&1; echo "$? $a $b $(du -sk /b | cut -f1)"; cat /o.json"""
+a=$(cut -d' ' -f1 /proc/uptime); /triage --out /b --json >/o.json 2>/dev/null; b=$(cut -d' ' -f1 /proc/uptime)
+/triage verify /b >/dev/null 2>&1; echo "$? $a $b $(du -sk /b | cut -f1)"; cat /o.json"""
 rows = []
 for name, image, pkg in IMAGES:
-    p = subprocess.run(["podman", "run", "--rm", "-v", f"{HERE}/.bin/hostveil:/hv:ro,z", image, "sh", "-c", SCRIPT],
+    p = subprocess.run(["podman", "run", "--rm", "-v", f"{HERE}/.bin/hostveil-triage:/triage:ro,z", "-v", f"{HERE}/.bin/hostveil:/usr/bin/hostveil:ro,z", image, "sh", "-c", SCRIPT],
                        capture_output=True, text=True, check=True)
     head, body = p.stdout.split("\n", 1)
     verify, a, b, kib = head.split()

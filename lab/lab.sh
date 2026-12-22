@@ -11,7 +11,9 @@
 # e4 runs in containers (podman) and needs no VM. Results land in results/.
 set -Eeuo pipefail
 cd "$(dirname "$0")"
-REPO=$(cd ../.. && pwd)
+REPO=$(cd .. && pwd)
+# The Hostveil checkout whose readiness checks and fixes the lab uses.
+HOSTVEIL_SRC=${HOSTVEIL_SRC:-$REPO/../hostveil}
 CACHE=${XDG_CACHE_HOME:-$HOME/.cache}/hostveil/fx
 PORT=${HOSTVEIL_FX_PORT:-2230}
 IMAGE_URL=https://cloud-images.ubuntu.com/noble/current/noble-server-cloudimg-amd64.img
@@ -95,8 +97,10 @@ stack() {
 }
 
 build() {
-  (cd "$REPO" && CGO_ENABLED=0 GOOS=linux GOARCH=amd64 go build -trimpath \
-     -ldflags "-X main.version=$(git describe --tags --always)-forensics" -o scripts/forensics/.bin/hostveil ./cmd/hostveil)
+  local bin=$PWD/.bin
+  export CGO_ENABLED=0 GOOS=linux GOARCH=amd64
+  (cd "$REPO" && go build -trimpath -ldflags "-X main.version=$(git describe --tags --always)-lab" -o "$bin/hostveil-triage" ./cmd/hostveil-triage)
+  (cd "$HOSTVEIL_SRC" && go build -trimpath -ldflags "-X main.version=$(git describe --tags --always)-lab" -o "$bin/hostveil" ./cmd/hostveil)
 }
 
 fetch() { rm -rf "results/$1"; vm "sudo tar -C /root/results -cz $1" | tar -C results -xz; }

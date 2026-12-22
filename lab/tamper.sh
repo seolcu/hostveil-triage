@@ -3,7 +3,8 @@
 # Run as root on the "stack" image. Writes /root/results/e5/.
 set -Eeuo pipefail
 export HOSTVEIL_NO_SUDO=1
-HV=/fx/.bin/hostveil
+export HOSTVEIL_BIN=/fx/.bin/hostveil
+TRIAGE=/fx/.bin/hostveil-triage
 O=/root/results/e5; W=/root/w
 rm -rf "$O" "$W"; mkdir -p "$O" "$W"
 
@@ -55,16 +56,16 @@ sha256sum /bin/sleep | cut -d' ' -f1 > "$O/sleep.sha256"
 ln -sf /dev/null /home/ops/.bash_history
 printf '# nothing\n' > /etc/cron.d/fx-old; touch -d 2024-01-01 /etc/cron.d/fx-old
 
-$HV triage --out "$O/bundle" >/dev/null 2>&1 || true
+$TRIAGE --out "$O/bundle" >/dev/null 2>&1 || true
 : > /etc/ld.so.preload
 B=$O/bundle
 
 # Sealing: the key never has to be on the collected host. Here it stands in
 # for the analyst's machine.
-$HV triage keygen --out "$W/analyst" >/dev/null
+$TRIAGE keygen --out "$W/analyst" >/dev/null
 curl -fsS -o "$W/tsa-ca.pem" https://freetsa.org/files/cacert.pem
-$HV triage seal --sign-key "$W/analyst.key" --tsa https://freetsa.org/tsr "$B" > "$O/seal.txt"
-verify() { $HV triage verify --json "$@" || true; }
+$TRIAGE seal --sign-key "$W/analyst.key" --tsa https://freetsa.org/tsr "$B" > "$O/seal.txt"
+verify() { $TRIAGE verify --json "$@" || true; }
 verify --pub-key "$W/analyst.pub" --tsa-ca "$W/tsa-ca.pem" "$B" > "$O/verify-intact.json"
 openssl ts -verify -data "$B/manifest.json" -in "$B/manifest.tsr" -CAfile "$W/tsa-ca.pem" > "$O/openssl.txt" 2>&1 || true
 
@@ -84,8 +85,8 @@ PY
 }
 for f in F1 F2 F3 F4; do cp -a "$B" "$W/$f"; edit "$W/$f"; done
 for f in F2 F3 F4; do rehash "$W/$f"; done
-$HV triage keygen --out "$W/intruder" >/dev/null
-$HV triage seal --sign-key "$W/intruder.key" "$W/F3" >/dev/null
+$TRIAGE keygen --out "$W/intruder" >/dev/null
+$TRIAGE seal --sign-key "$W/intruder.key" "$W/F3" >/dev/null
 cat > "$W/ca.cnf" <<'CNF'
 [req]
 distinguished_name=dn
@@ -116,5 +117,5 @@ for f in F1 F2 F3 F4; do
   verify --pub-key "$W/analyst.pub" "$W/$f" > "$O/$f-key.json"
   verify --tsa-ca "$W/tsa-ca.pem" "$W/$f" > "$O/$f-tsa.json"
 done
-$HV triage export --format case-uco --out "$O/case.jsonld" "$B"
+$TRIAGE export --format case-uco --out "$O/case.jsonld" "$B"
 echo e5_ok

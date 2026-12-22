@@ -1,0 +1,15 @@
+version: "2"
+run:
+  timeout: 3m
+linters:
+  default: none
+  enable: [staticcheck, ineffassign, misspell, gosec, nolintlint]
+  settings:
+    nolintlint:
+      require-explanation: true
+      require-specific: true
+      allow-unused: false
+  exclusions:
+    rules:
+      - path: _test\.go
+        linters: [gosec]

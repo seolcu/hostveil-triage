@@ -16,7 +16,8 @@ tools=("$@")
 [[ ${#tools[@]} -gt 0 ]] || tools=(triage rkhunter chkrootkit lynis uac)
 base=/root/results/$label
 mkdir -p "$base"
-HV=/fx/.bin/hostveil
+export HOSTVEIL_BIN=/fx/.bin/hostveil
+TRIAGE=/fx/.bin/hostveil-triage
 
 footprint() {
   # Files under the host's own trees whose content or inode changed after
@@ -33,7 +34,7 @@ for t in "${tools[@]}"; do
   start=$(date +%s.%N)
   case $t in
     triage)
-      HOSTVEIL_NO_SUDO=1 "$HV" triage --out "$out/bundle" --since 30d >"$out/stdout.txt" 2>"$out/stderr.txt"
+      HOSTVEIL_NO_SUDO=1 "$TRIAGE" --out "$out/bundle" --since 30d >"$out/stdout.txt" 2>"$out/stderr.txt"
       echo $? > "$out/exit" ;;
     rkhunter)
       rkhunter --check --sk --rwo --nocolors >"$out/stdout.txt" 2>"$out/stderr.txt"

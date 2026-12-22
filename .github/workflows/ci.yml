@@ -1,0 +1,66 @@
+name: CI
+
+on:
+  pull_request:
+  push:
+    branches: [main]
+  schedule:
+    - cron: "43 4 * * 1" # new advisories and a longer fuzz run, weekly
+  workflow_call:
+    inputs:
+      ref:
+        type: string
+        required: true
+
+permissions:
+  contents: read
+
+jobs:
+  gate:
+    runs-on: ubuntu-latest
+    timeout-minutes: 10
+    steps:
+      - uses: actions/checkout@v7
+        with:
+          ref: ${{ inputs.ref }}
+      - uses: actions/setup-go@v7
+        with:
+          go-version: "1.26"
+          check-latest: true
+      - run: scripts/gate.sh
+
+  container:
+    runs-on: ubuntu-latest
+    timeout-minutes: 10
+    strategy:
+      fail-fast: false
+      matrix:
+        image: ["debian:13", "fedora:latest", "alpine:latest"]
+    steps:
+      - uses: actions/checkout@v7
+        with:
+          ref: ${{ inputs.ref }}
+      - uses: actions/setup-go@v7
+        with:
+          go-version: "1.26"
+          check-latest: true
+      - run: CGO_ENABLED=0 go build ./cmd/hostveil-triage
+      - name: Collect a bundle and verify it
+        run: |
+          docker run --rm -v "$PWD/hostveil-triage:/triage:ro" ${{ matrix.image }} sh -ec '
+            /triage --out /b
+            /triage verify /b
+            chmod 600 /b/report.md && echo x >> /b/report.md
+            if /triage verify /b; then echo "a changed bundle verified"; exit 1; fi'
+
+  fuzz:
+    if: github.event_name == 'schedule'
+    runs-on: ubuntu-latest
+    timeout-minutes: 15
+    steps:
+      - uses: actions/checkout@v7
+      - uses: actions/setup-go@v7
+        with:
+          go-version: "1.26"
+          check-latest: true
+      - run: go test ./internal/triage -run '^$' -fuzz '^FuzzParseTimestamp$' -fuzztime 5m

@@ -1,20 +1,9 @@
-# Forensics testbed
+# Forensics lab
 
-Measures the forensic-readiness domain (`forensic.*`) and `hostveil triage`
-against tools that already exist, on a throwaway Ubuntu 24.04 web server.
-
-```bash
-./run.sh up      # cross-compile Hostveil, boot + provision the VM, snapshot "clean"
-./run.sh e1      # experiment 1: detection, false positives, time, footprint
-./run.sh e2      # experiment 2: what a stock vs. a readied host can still answer after a reboot
-./run.sh score   # results/summary.json and results/summary.md
-./run.sh destroy
-```
-
-Needs Vagrant with vagrant-libvirt and the `cloud-image/ubuntu-24.04` box,
-and Go on the host.
-
-`lab.sh` runs the same two experiments and six more on QEMU/KVM alone:
+Measures `hostveil triage` and Hostveil's forensic-readiness checks
+(`forensic.*`) against existing tools, on a throwaway Ubuntu 24.04 web server.
+It runs on QEMU/KVM and builds both programs from source. Hostveil is taken
+from `../hostveil`; set `HOSTVEIL_SRC` to use another checkout.
 
 ```bash
 ./lab.sh images  # download the Ubuntu cloud image and prepare the two disks
@@ -87,6 +76,6 @@ stay in the table as misses.
 ## Measured results
 
 `measurements/2026-12-20-summary.{json,md}` holds experiments 1 and 2, and
-`measurements/2026-12-20-summary2.json` experiments 3 to 8, all with v3.41.1.
+`measurements/2026-12-20-summary2.json` experiments 3 to 8, all with Hostveil v3.41.1, the last release that included triage.
 `2026-12-20-first-run.json` holds experiments 7 and 8 before the two reporting
 fixes they led to. `measurements/2026-10-25-summary.{json,md}` is the older run, scored by `score.py` against `truth.json`.

@@ -16,7 +16,7 @@ import (
 	"strings"
 	"time"
 
-	"github.com/seolcu/hostveil/internal/platform"
+	"github.com/seolcu/hostveil-triage/internal/platform"
 )
 
 // Options configures one collection.
@@ -27,6 +27,9 @@ type Options struct {
 	Runner  platform.CommandRunner
 	Version string
 	Now     func() time.Time
+	// Hostveil is the path of the hostveil binary whose forensic-readiness
+	// check is recorded in the bundle. Empty means it is not installed.
+	Hostveil string
 	// Exe is this binary's path, hashed into the manifest so the bundle
 	// names exactly which collector produced it.
 	Exe string

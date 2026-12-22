@@ -1,0 +1,33 @@
+version: 2
+project_name: hostveil-triage
+
+builds:
+  - main: ./cmd/hostveil-triage/
+    binary: hostveil-triage
+    mod_timestamp: "{{ .CommitTimestamp }}"
+    flags: [-trimpath]
+    ldflags: ["-s -w -X main.version=v{{.Version}}"]
+    env: [CGO_ENABLED=0]
+    goos: [linux, darwin]
+    goarch: [amd64, arm64]
+
+# Hostveil's `addon install` downloads these names. Do not change them.
+archives:
+  - name_template: "{{ .ProjectName }}-{{ .Os }}-{{ .Arch }}"
+    formats: ["tar.gz"]
+
+checksum:
+  name_template: "{{ .ProjectName }}-checksums.txt"
+  algorithm: sha256
+
+sboms:
+  - artifacts: archive
+
+changelog:
+  disable: true
+
+release:
+  github:
+    owner: seolcu
+    name: hostveil-triage
+  mode: keep-existing

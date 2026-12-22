@@ -129,13 +129,13 @@ def tool_row(tool):
 def verify_bundles():
     """Re-hash each fetched bundle with the host binary, then tamper with a
     copy and check verify notices."""
-    hv = os.path.join(HERE, ".bin", "hostveil")
+    triage = os.path.join(HERE, ".bin", "hostveil-triage")
     out = {}
     for label in ["e1-clean", "e1-attacked", "e2-default", "e2-ready"]:
         b = os.path.join(RES, label, "triage", "bundle")
         if not os.path.isdir(b):
             continue
-        r = subprocess.run([hv, "triage", "verify", b], capture_output=True, text=True)
+        r = subprocess.run([triage, "verify", b], capture_output=True, text=True)
         out[label] = {"exit": r.returncode, "summary": r.stdout.strip().splitlines()[0] if r.stdout else ""}
     b = os.path.join(RES, "e1-attacked", "triage", "bundle")
     if os.path.isdir(b):
@@ -146,7 +146,7 @@ def verify_bundles():
         os.chmod(victim, 0o600)
         with open(victim, "a") as f:
             f.write("x")
-        r = subprocess.run([hv, "triage", "verify", t], capture_output=True, text=True)
+        r = subprocess.run([triage, "verify", t], capture_output=True, text=True)
         out["tampered"] = {"exit": r.returncode, "output": r.stdout.strip()}
         subprocess.run(["rm", "-rf", t])
     return out
@@ -154,12 +154,12 @@ def verify_bundles():
 
 def diff_bundles():
     """Run offline baseline comparison between e1-clean and e1-attacked."""
-    hv = os.path.join(HERE, ".bin", "hostveil")
+    triage = os.path.join(HERE, ".bin", "hostveil-triage")
     base = os.path.join(RES, "e1-clean", "triage", "bundle")
     curr = os.path.join(RES, "e1-attacked", "triage", "bundle")
-    if not (os.path.isfile(hv) and os.path.isdir(base) and os.path.isdir(curr)):
+    if not (os.path.isfile(triage) and os.path.isdir(base) and os.path.isdir(curr)):
         return None
-    r = subprocess.run([hv, "triage", "diff", "--json", base, curr], capture_output=True, text=True)
+    r = subprocess.run([triage, "diff", "--json", base, curr], capture_output=True, text=True)
     if not r.stdout.strip():
         return {"exit": r.returncode, "changes": []}
     data = json.loads(r.stdout)

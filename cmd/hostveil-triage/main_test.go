@@ -1,0 +1,99 @@
+package main
+
+import (
+	"context"
+	"io"
+	"os"
+	"path/filepath"
+	"strings"
+	"testing"
+	"time"
+)
+
+func capture(t *testing.T, args ...string) (code int, stdout string) {
+	t.Helper()
+	r, w, err := os.Pipe()
+	if err != nil {
+		t.Fatal(err)
+	}
+	old := os.Stdout
+	os.Stdout = w
+	defer func() { os.Stdout = old }()
+	done := make(chan string)
+	go func() { b, _ := io.ReadAll(r); done <- string(b) }()
+	code = run(context.Background(), args)
+	_ = w.Close()
+	return code, <-done
+}
+
+func TestHelpGoesToStdoutAndExitsZero(t *testing.T) {
+	for _, sub := range []string{"", "verify", "analyze", "diff", "seal", "keygen", "export"} {
+		for _, h := range []string{"-h", "--help"} {
+			args := []string{h}
+			if sub != "" {
+				args = []string{sub, h}
+			}
+			code, out := capture(t, args...)
+			if code != 0 || !strings.Contains(out, "hostveil triage") {
+				t.Errorf("%v: exit %d, output %q", args, code, out)
+			}
+		}
+	}
+}
+
+func TestUsageErrorsExitTwo(t *testing.T) {
+	for _, args := range [][]string{
+		{"nonsense"}, {"--nonsense"}, {"verify"}, {"analyze", "a", "b"}, {"diff", "a"},
+		{"seal", "dir"}, {"export", "--format", "x", "dir"}, {"--since", "0d"}, {"stray-argument"},
+	} {
+		if code, _ := capture(t, args...); code != 2 {
+			t.Errorf("%v: exit %d, want 2", args, code)
+		}
+	}
+}
+
+func TestKeygenWritesAPrivateKeyOnlyTheOwnerCanRead(t *testing.T) {
+	prefix := filepath.Join(t.TempDir(), "k")
+	if code, _ := capture(t, "keygen", "--out", prefix); code != 0 {
+		t.Fatalf("exit %d", code)
+	}
+	fi, err := os.Stat(prefix + ".key")
+	if err != nil || fi.Mode().Perm() != 0o600 {
+		t.Errorf("private key: %v %v", fi, err)
+	}
+}
+
+func TestHostveilPathIgnoresARelativePath(t *testing.T) {
+	bin := filepath.Join(t.TempDir(), "hostveil")
+	if err := os.WriteFile(bin, nil, 0o600); err != nil {
+		t.Fatal(err)
+	}
+	t.Setenv("HOSTVEIL_BIN", bin)
+	if got := hostveilPath(); got != bin {
+		t.Errorf("got %q, want %q", got, bin)
+	}
+	t.Chdir(filepath.Dir(bin))
+	t.Setenv("HOSTVEIL_BIN", "hostveil")
+	if got := hostveilPath(); got == "hostveil" {
+		t.Error("a relative HOSTVEIL_BIN was accepted")
+	}
+}
+
+func TestParseSince(t *testing.T) {
+	for in, want := range map[string]time.Duration{"30d": 720 * time.Hour, "2w": 336 * time.Hour, "48h": 48 * time.Hour} {
+		if got, err := parseSince(in); err != nil || got != want {
+			t.Errorf("%s: %v %v", in, got, err)
+		}
+	}
+	for _, in := range []string{"", "0d", "-1d", "soon"} {
+		if _, err := parseSince(in); err == nil {
+			t.Errorf("%q was accepted", in)
+		}
+	}
+}
+
+func TestSameFilesystemUsesTheNearestExistingParent(t *testing.T) {
+	if !sameFilesystem("/definitely-nonexistent-hostveil-triage-path", "/") {
+		t.Error("a missing path directly under / shares its filesystem")
+	}
+}

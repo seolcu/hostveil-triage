@@ -92,7 +92,7 @@ def fill(text, test):
 
 TOOLS = r"""
 cd /root; rm -rf /root/o; mkdir -p /root/o
-HOSTVEIL_NO_SUDO=1 /fx/.bin/hostveil triage --out /root/o/b --json >/root/o/triage.json 2>/dev/null
+HOSTVEIL_NO_SUDO=1 HOSTVEIL_BIN=/fx/.bin/hostveil /fx/.bin/hostveil-triage --out /root/o/b --json >/root/o/triage.json 2>/dev/null
 rkhunter --check --sk --rwo --nocolors >/root/o/rkhunter 2>&1
 chkrootkit -q >/root/o/chkrootkit 2>&1
 lynis audit system --quick --no-colors --quiet >/dev/null 2>&1; grep -E '^(warning|suggestion)\[\]=' /var/log/lynis-report.dat >/root/o/lynis

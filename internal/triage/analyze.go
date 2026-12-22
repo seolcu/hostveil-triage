@@ -21,7 +21,7 @@ import (
 	"strings"
 	"time"
 
-	"github.com/seolcu/hostveil/internal/platform"
+	"github.com/seolcu/hostveil-triage/internal/platform"
 )
 
 // maxGzipDecompress bounds the uncompressed bytes read from a single .gz
@@ -1136,7 +1136,17 @@ var readinessGaps = map[string]string{
 	"forensic.docker-log-disabled":      "What happened inside running containers?",
 }
 
+// readinessQuestion is the gap a readiness check leaves when it could not run
+// or finish.
+const readinessQuestion = "Which logs does this host not keep?"
+
 func (an *analysis) gaps() {
+	for _, a := range an.b.m.Artifacts {
+		if a.Name == "readiness" && a.Error != "" {
+			an.res.Gaps = append(an.res.Gaps, Gap{Question: readinessQuestion,
+				Reason: "The forensic-readiness check did not finish: " + a.Error + "."})
+		}
+	}
 	if _, text, ok := an.b.one("readiness"); ok {
 		var fs []struct{ ID, Title, Description string }
 		_ = json.Unmarshal([]byte(text), &fs)

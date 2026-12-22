@@ -1,0 +1,73 @@
+# hostveil-triage
+
+[한국어](README.ko.md)
+
+An add-on for [Hostveil](https://github.com/seolcu/hostveil) that helps you find out whether a Linux server has already been broken into. It collects evidence from the running host into one directory and reports what that evidence shows. It changes nothing on the host apart from writing that directory.
+
+## Installation
+
+With Hostveil 4.0 or newer:
+
+```bash
+hostveil addon install triage
+sudo hostveil triage
+```
+
+To analyse bundles on another machine, download the archive for that machine from the [releases page](https://github.com/seolcu/hostveil-triage/releases) and run `hostveil-triage` directly. It takes the same arguments as `hostveil triage`. Collection needs Linux; the other commands also run on macOS.
+
+## Collecting a bundle
+
+```bash
+sudo hostveil triage --out /mnt/usb/evidence --since 30d
+```
+
+| Flag | Default | Description |
+|---|---|---|
+| `--out DIR` | `./hostveil-triage-<host>-<time>` | Where to write the bundle. It must not exist or must be empty. Use another disk if you may need to show the evidence to someone. |
+| `--since SPAN` | `30d` | How far back to read logs and file changes: `7d`, `2w`, `48h`. |
+| `--sign-key FILE` | none | Sign `manifest.json` with this Ed25519 private key. |
+| `--tsa URL` | none | Get an RFC 3161 timestamp for `manifest.json` from this authority. |
+| `--json` | off | Print structured JSON. |
+
+Processes and sockets are read first, then the files that let a program survive a reboot, then the logs. This is the order in which the evidence would disappear. Password hashes are never copied: for `/etc/shadow` the bundle records only whether each account has a password, has none, or is locked.
+
+## Verdicts
+
+| Verdict | Meaning |
+|---|---|
+| Attempt | An attack that left no sign of success, such as the scans and password guesses every public server receives. |
+| Suspicious | Something a normal host also does, for you to confirm. |
+| Compromise | Something a healthy host does not do, such as a script run from an upload directory or a setuid program that no package installed. |
+
+Each item in `report.md` names the artifact and line it is based on. The report also lists the questions the bundle cannot answer because the host did not keep the evidence. Most of those come from Hostveil's forensic-readiness check (`hostveil scan --with forensic`), which triage runs if Hostveil is installed. The exit code is 3 when there is a sign of compromise.
+
+## Working with a bundle
+
+| Command | What it does |
+|---|---|
+| `hostveil triage verify DIR` | Hashes the files again and names any that changed, are missing or were added. `--pub-key` checks the signature and `--tsa-ca` the timestamp. |
+| `hostveil triage analyze DIR` | Writes the report again from the bundle alone. |
+| `hostveil triage diff BASE CURRENT` | Compares two bundles: new accounts, SSH keys, persistence files, setuid programs, listening ports, kernel modules, containers and modified packages. |
+| `hostveil triage keygen` | Creates an Ed25519 key pair. |
+| `hostveil triage seal DIR` | Signs or timestamps a bundle that was copied to another machine, so the private key never has to be on the host under examination. |
+| `hostveil triage export DIR` | Writes a CASE/UCO JSON-LD document. |
+
+Collection ends by printing the SHA-256 of `manifest.json`. Write it down somewhere the host cannot reach. An intruder with root could change both the evidence and the manifest, and that hash is how you would notice.
+
+## Limits
+
+Triage runs on the host it examines and uses that host's kernel and tools. It compares several views of the same data to find hidden processes, but a kernel rootkit can lie to all of them. A report with no signs of compromise describes the evidence this host recorded and does not prove that the host is clean.
+
+## Measurements
+
+`lab/` holds the experiments that compare triage with rkhunter, chkrootkit, Lynis and UAC, and their results. See [lab/README.md](lab/README.md).
+
+## Development
+
+Go 1.26, standard library only. `scripts/gate.sh` runs every CI check. Report security problems privately through the repository's Security tab.
+
+This code was part of Hostveil until v3.41.1 and was split out with its history. References such as `seolcu/hostveil#938` in old commits point to pull requests there.
+
+## License
+
+[GPL-3.0](LICENSE)

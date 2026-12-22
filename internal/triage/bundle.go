@@ -6,33 +6,30 @@ import (
 	"encoding/csv"
 	"encoding/hex"
 	"encoding/json"
+	"errors"
 	"fmt"
 	"os"
 	"path/filepath"
 	"sort"
 	"strings"
 	"time"
-
-	forensiccheck "github.com/seolcu/hostveil/internal/check/forensic"
-	"github.com/seolcu/hostveil/internal/platform"
 )
 
 // Run collects a bundle, analyses it, writes the analysis beside it, and
 // seals the manifest. It returns the result and the manifest's SHA-256,
 // which the caller shows the operator to record elsewhere.
-func Run(ctx context.Context, opts Options, env platform.Env) (*Result, *Manifest, string, error) {
+func Run(ctx context.Context, opts Options) (*Result, *Manifest, string, error) {
 	if opts.Root == "" {
 		opts.Root = "/"
 	}
 	if opts.Now == nil {
 		opts.Now = time.Now
 	}
-	opts.Runner = env.Runner
 	m, err := Collect(ctx, opts)
 	if err != nil {
 		return nil, nil, "", err
 	}
-	readiness(ctx, opts, env, m)
+	readiness(ctx, opts, m)
 	m.FinishedUTC = opts.Now().UTC()
 	if err := writeManifest(opts.Out, m); err != nil {
 		return nil, nil, "", err
@@ -73,26 +70,72 @@ func Run(ctx context.Context, opts Options, env platform.Env) (*Result, *Manifes
 	return res, m, seal, err
 }
 
-// readiness runs the forensic-readiness checker against the live host and
-// stores its findings in the bundle, so the gaps it implies can be derived
-// from the bundle later like everything else.
-func readiness(ctx context.Context, opts Options, env platform.Env, m *Manifest) {
-	a := Artifact{Name: "readiness", Path: "artifacts/readiness.json", Phase: 3, Kind: "derived", Source: "Hostveil forensic-readiness checker"}
-	chk := &forensiccheck.Checker{Root: opts.Root}
-	fs, err := chk.Check(ctx, env)
+// readinessArgv is the scan readiness records. A scan limited with --only
+// saves nothing on the host.
+func readinessArgv(hostveil string) []string {
+	return []string{hostveil, "scan", "--only", "forensic", "--json"}
+}
+
+type readinessRow struct{ ID, Title, Description string }
+
+// readiness records what the installed Hostveil's forensic-readiness check
+// says about the live host, so the gaps it implies can be derived from the
+// bundle later. A check that failed or covered part of its ground leaves an
+// error on the artifact, which gaps reports.
+func readiness(ctx context.Context, opts Options, m *Manifest) {
+	a := Artifact{Name: "readiness", Path: "artifacts/readiness.json", Phase: 3, Kind: "derived",
+		Source: "Hostveil forensic-readiness check", CollectedAt: opts.Now().UTC()}
+	rows, err := readinessRows(ctx, opts)
 	if err != nil {
 		a.Error = err.Error()
 	}
-	type row struct{ ID, Title, Description string }
-	var rows []row
-	for _, f := range fs {
-		rows = append(rows, row{f.ID, f.Title, f.Description})
+	if rows != nil {
+		data, _ := json.MarshalIndent(rows, "", "  ")
+		if werr := os.WriteFile(filepath.Join(opts.Out, a.Path), data, 0o400); werr != nil {
+			a.Error = werr.Error()
+		} else {
+			sum := sha256.Sum256(data)
+			a.SHA256, a.Size = hex.EncodeToString(sum[:]), int64(len(data))
+		}
 	}
-	data, _ := json.MarshalIndent(rows, "", "  ")
-	_ = os.WriteFile(filepath.Join(opts.Out, a.Path), data, 0o400)
-	sum := sha256.Sum256(data)
-	a.SHA256, a.Size, a.CollectedAt = hex.EncodeToString(sum[:]), int64(len(data)), opts.Now().UTC()
 	m.Artifacts = append(m.Artifacts, a)
+}
+
+// readinessRows returns nil rows when the check gave no answer at all.
+func readinessRows(ctx context.Context, opts Options) ([]readinessRow, error) {
+	if opts.Hostveil == "" {
+		return nil, errors.New("hostveil is not installed on this host")
+	}
+	argv := readinessArgv(opts.Hostveil)
+	out, runErr := opts.Runner.Run(ctx, argv[0], argv[1:]...)
+	var report struct {
+		Findings []readinessRow `json:"findings"`
+		Domains  []struct {
+			Source string `json:"source"`
+			State  string `json:"state"`
+			Reason string `json:"reason"`
+		} `json:"domains"`
+	}
+	if err := json.Unmarshal(out, &report); err != nil {
+		if runErr != nil {
+			return nil, runErr
+		}
+		return nil, fmt.Errorf("reading the output of hostveil scan: %w", err)
+	}
+	for _, d := range report.Domains {
+		if d.Source != "forensic" {
+			continue
+		}
+		rows := append([]readinessRow{}, report.Findings...)
+		switch d.State {
+		case "done":
+			return rows, nil
+		case "degraded":
+			return rows, errors.New(d.Reason)
+		}
+		return nil, fmt.Errorf("the check is %s: %s", d.State, d.Reason)
+	}
+	return nil, errors.New("this hostveil has no forensic-readiness check; it needs 3.36.0 or newer")
 }
 
 func writeManifest(dir string, m *Manifest) error {

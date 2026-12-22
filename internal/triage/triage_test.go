@@ -11,8 +11,7 @@ import (
 	"time"
 	"unicode/utf8"
 
-	"github.com/seolcu/hostveil/internal/check/checktest"
-	"github.com/seolcu/hostveil/internal/platform"
+	"github.com/seolcu/hostveil-triage/internal/platform/platformtest"
 )
 
 var testNow = time.Date(2026, 10, 25, 3, 0, 0, 0, time.UTC)
@@ -20,11 +19,11 @@ var testNow = time.Date(2026, 10, 25, 3, 0, 0, 0, time.UTC)
 type fakeHost struct {
 	t    *testing.T
 	root string
-	r    *checktest.Runner
+	r    *platformtest.Runner
 }
 
 func newFakeHost(t *testing.T) *fakeHost {
-	h := &fakeHost{t: t, root: t.TempDir(), r: checktest.New()}
+	h := &fakeHost{t: t, root: t.TempDir(), r: platformtest.New()}
 	h.write("/etc/passwd", "root:x:0:0:root:/root:/bin/bash\nwww-data:x:33:33::/var/www:/usr/sbin/nologin\nalice:x:1000:1000::/home/alice:/bin/bash\n")
 	h.write("/etc/shadow", "root:!:20000::::::\nalice:$6$hash:20000::::::\n")
 	h.write("/home/alice/.ssh/authorized_keys", "ssh-ed25519 AAAAC3NzaC1lZDI1NTE5AAAAIOMqqnkVzrm0SdG6UOoqKLsabgH5C9okWi0dh2l9GKJl alice@laptop\n")
@@ -46,9 +45,9 @@ func (h *fakeHost) run() (*Result, string, string) {
 	h.t.Helper()
 	out := filepath.Join(h.t.TempDir(), "bundle")
 	res, _, seal, err := Run(context.Background(), Options{
-		Out: out, Since: 30 * 24 * time.Hour, Root: h.root, Version: "test",
+		Out: out, Since: 30 * 24 * time.Hour, Root: h.root, Version: "test", Runner: h.r, Hostveil: "hostveil",
 		Now: func() time.Time { return testNow },
-	}, platform.Env{ServiceManager: platform.SMSystemd, Runner: h.r})
+	})
 	if err != nil {
 		h.t.Fatal(err)
 	}
@@ -118,7 +117,7 @@ func TestTracesOfACompromiseAreReported(t *testing.T) {
 		t.Fatal(err)
 	}
 	h.r.Script("  801   800 www-data                             12 sh -c id\n", "ps", "-eo", "pid=,ppid=,user:32=,etimes=,args=")
-	h.r.Fail(fmt.Errorf("%w: dpkg-query: no path found matching pattern /tmp/.cache/sh", checktest.ExitStatus(1)), "dpkg", "-S", "/tmp/.cache/sh")
+	h.r.Fail(fmt.Errorf("%w: dpkg-query: no path found matching pattern /tmp/.cache/sh", platformtest.ExitStatus(1)), "dpkg", "-S", "/tmp/.cache/sh")
 	h.r.Script("??5??????   /usr/bin/ls\n??5?????? c /etc/ssh/sshd_config\n", "dpkg", "--verify")
 
 	res, _, _ := h.run()
@@ -145,19 +144,69 @@ func TestTracesOfACompromiseAreReported(t *testing.T) {
 	}
 }
 
+const readyScan = `{"findings":[],"domains":[{"source":"forensic","state":"done"}]}`
+
+func gapFindings(res *Result) map[string]bool {
+	out := map[string]bool{}
+	for _, g := range res.Gaps {
+		out[g.Finding] = true
+	}
+	return out
+}
+
 func TestGapsComeFromReadiness(t *testing.T) {
 	h := newFakeHost(t)
-	h.write("/usr/sbin/apache2", "")
-	h.r.Script("LoadState=not-found\nActiveState=inactive\n", "systemctl", "show", "auditd.service", "--property=LoadState,ActiveState")
-	res, _, _ := h.run()
-	found := false
+	h.r.Script(`{"findings":[{"id":"forensic.auditd-missing","title":"auditd is not installed","description":"d"}],
+		"domains":[{"source":"forensic","state":"degraded","reason":"could not read /etc/logrotate.d"}]}`,
+		readinessArgv("hostveil")...)
+	res, out, _ := h.run()
+	if !gapFindings(res)["forensic.auditd-missing"] {
+		t.Errorf("no gap for a host without auditd: %+v", res.Gaps)
+	}
+	if !hasGap(res, readinessQuestion) {
+		t.Errorf("a partial readiness check must be reported as a gap: %+v", res.Gaps)
+	}
+	if v, err := Verify(out); err != nil || !v.OK() {
+		t.Errorf("bundle does not verify: %+v %v", v, err)
+	}
+}
+
+func hasGap(res *Result, question string) bool {
 	for _, g := range res.Gaps {
-		if g.Finding == "forensic.auditd-missing" {
-			found = true
+		if g.Question == question {
+			return true
 		}
 	}
-	if !found {
-		t.Errorf("no gap for a host without auditd: %+v", res.Gaps)
+	return false
+}
+
+// A readiness check that did not run must not read as a host with no gaps.
+func TestAReadinessCheckThatDidNotRunIsAGap(t *testing.T) {
+	argv := readinessArgv("hostveil")
+	for name, script := range map[string]func(*fakeHost){
+		"command fails": func(h *fakeHost) { h.r.Fail(platformtest.ExitStatus(2), argv...) },
+		"not JSON":      func(h *fakeHost) { h.r.Script("usage: hostveil", argv...) },
+		"domain error": func(h *fakeHost) {
+			h.r.Script(`{"findings":[],"domains":[{"source":"forensic","state":"error","reason":"boom"}]}`, argv...)
+		},
+		"domain absent": func(h *fakeHost) { h.r.Script(`{"findings":[],"domains":[]}`, argv...) },
+	} {
+		t.Run(name, func(t *testing.T) {
+			h := newFakeHost(t)
+			script(h)
+			res, out, _ := h.run()
+			if !hasGap(res, readinessQuestion) {
+				t.Errorf("no gap reported: %+v", res.Gaps)
+			}
+			if v, err := Verify(out); err != nil || !v.OK() {
+				t.Errorf("bundle does not verify: %+v %v", v, err)
+			}
+		})
+	}
+	h := newFakeHost(t)
+	h.r.Script(readyScan, argv...)
+	if res, _, _ := h.run(); hasGap(res, readinessQuestion) {
+		t.Errorf("a completed readiness check was reported as missing: %+v", res.Gaps)
 	}
 }
 
@@ -239,7 +288,7 @@ func TestPackagedFilesAreNotBackdatingOrUnpackaged(t *testing.T) {
 		t.Fatal(err)
 	}
 	h.r.Script("e2fsprogs: /etc/cron.d/e2scrub_all\n", "dpkg", "-S", "/etc/cron.d/e2scrub_all")
-	h.r.Fail(fmt.Errorf("%w: dpkg-query: no path found matching pattern /usr/bin/fusermount3", checktest.ExitStatus(1)), "dpkg", "-S", "/usr/bin/fusermount3")
+	h.r.Fail(fmt.Errorf("%w: dpkg-query: no path found matching pattern /usr/bin/fusermount3", platformtest.ExitStatus(1)), "dpkg", "-S", "/usr/bin/fusermount3")
 	h.r.Script("fuse3: /bin/fusermount3\n", "dpkg", "-S", "/bin/fusermount3")
 	h.r.Script("", "dpkg", "--verify")
 
@@ -379,7 +428,8 @@ func TestRunDefaultsNilNow(t *testing.T) {
 		Out:     out,
 		Root:    h.root,
 		Version: "test",
-	}, platform.Env{ServiceManager: platform.SMSystemd, Runner: h.r})
+		Runner:  h.r,
+	})
 	if err != nil {
 		t.Fatalf("Run with nil Now failed: %v", err)
 	}

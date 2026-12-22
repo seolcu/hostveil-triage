@@ -9,7 +9,7 @@ import (
 	"strings"
 	"time"
 
-	"github.com/seolcu/hostveil/internal/platform"
+	"github.com/seolcu/hostveil-triage/internal/platform"
 )
 
 const (
@@ -50,7 +50,7 @@ func sanitizeContainerName(name string) string {
 // containerRuntime picks docker when reachable, falling back to podman.
 // Returns "" when neither runtime is available on the host.
 func (c *collector) containerRuntime(ctx context.Context) string {
-	if ok, _ := platform.DockerReachable(ctx, c.opts.Runner); ok {
+	if platform.DockerReachable(ctx, c.opts.Runner) {
 		return "docker"
 	}
 	if platform.Has(c.opts.Runner, "podman") {

@@ -39,7 +39,7 @@ for n in (0, 10_000, 100_000, 500_000, 1_000_000):
     runs = []
     for _ in range(3):
         shutil.rmtree("/root/b", ignore_errors=True)
-        p = subprocess.run(["/usr/bin/time", "-v", "/fx/.bin/hostveil", "triage", "--out", "/root/b", "--json"],
+        p = subprocess.run(["/usr/bin/time", "-v", "/fx/.bin/hostveil-triage", "--out", "/root/b", "--json"],
                            capture_output=True, text=True, env=os.environ | {"HOSTVEIL_NO_SUDO": "1"})
         h, m, s = ("0:" + re.search(r"Elapsed.*: ([\d:.]+)", p.stderr).group(1)).split(":")[-3:]
         runs.append((int(h) * 3600 + int(m) * 60 + float(s), int(re.search(r"Maximum resident.*: (\d+)", p.stderr).group(1)) / 1024))
