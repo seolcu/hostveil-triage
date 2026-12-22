@@ -119,9 +119,9 @@ func validateArtifactPath(absDir, realDir, rel string) (string, error) {
 func (b *bundle) all(name string) []Artifact {
 	var out []Artifact
 	for _, a := range b.m.Artifacts {
-		// An artifact that failed but still holds output is read: dpkg --verify
-		// exits non-zero exactly when it has something to say, and a partial
-		// readiness check still found what it found.
+		// A failed artifact that holds output is read too: dpkg --verify exits
+		// non-zero when a file differs, and a partial readiness check still has
+		// findings.
 		if a.Name == name && (a.Error == "" || a.Size > 0) {
 			out = append(out, a)
 		}
@@ -232,10 +232,8 @@ func Analyze(dir string) (*Result, *Manifest, error) {
 	return &an.res, &b.m, nil
 }
 
-// IDPrefix namespaces every indicator. An indicator is not a finding (it
-// is a conclusion about the past) so no indicator ID
-// may read as one: none starts with, or contains, a detection domain's name
-// followed by a dot (login.* is fine), which internal/docs enforces.
+// IDPrefix namespaces every indicator, so that no indicator ID can be taken for
+// a Hostveil finding ID such as ssh.rootlogin.
 const IDPrefix = "triage."
 
 func (an *analysis) add(in Indicator) {
@@ -251,7 +249,7 @@ func (an *analysis) add(in Indicator) {
 
 // maxEvidence bounds the lines an indicator quotes. Ten are enough where the
 // rest repeat them. The recent-change indicator asks the reader to recognise
-// each file, so a file it leaves out is one nobody is asked about.
+// each file, so it has a higher limit.
 func maxEvidence(id string) int {
 	if id == IDPrefix+"persistence.recent-change" {
 		return 200
@@ -288,7 +286,7 @@ func (an *analysis) accounts() {
 		if f[2] == "0" && f[0] != "root" {
 			an.add(Indicator{ID: "account.uid0", Verdict: Compromise,
 				Title:    "An account other than root has root's user ID",
-				Detail:   "Account " + f[0] + " has UID 0, which makes it root under another name. No distribution creates one; it is a classic way to keep root access that survives a password change.",
+				Detail:   "Account " + f[0] + " has UID 0, which gives it full root rights under another name. No distribution creates such an account. Intruders do, because it keeps working after root's password is changed.",
 				Evidence: []Evidence{{Artifact: a.Path, Line: i + 1, Text: l}}})
 		}
 	}
@@ -299,7 +297,7 @@ func (an *analysis) accounts() {
 			if len(f) >= 2 && f[1] == "empty" && shells[f[0]] {
 				an.add(Indicator{ID: "account.empty-password", Verdict: Compromise,
 					Title:    "A login account has an empty password",
-					Detail:   "Account " + f[0] + " can log in with no password at all. Distributions never ship one; it is either a serious mistake or a door someone left.",
+					Detail:   "Account " + f[0] + " can log in without a password. No distribution ships an account like this, so someone on this host removed the password.",
 					Evidence: []Evidence{{Artifact: s.Path, Line: i + 1, Text: f[0] + "\tempty"}}})
 			}
 		}
@@ -441,7 +439,7 @@ func (an *analysis) ssh() {
 			afterGuessing++
 			an.add(Indicator{ID: "login.after-guessing", Verdict: Compromise,
 				Title:  "A login succeeded from an address that had been guessing passwords",
-				Detail: fmt.Sprintf("%s logged in as %s from %s after %d failed attempts from the same address. That is what a successful brute force looks like.", method, user, ip, s.fails),
+				Detail: fmt.Sprintf("%s logged in as %s from %s after %d failed attempts from the same address. Unless this was you, someone broke in.", method, user, ip, s.fails),
 				First:  s.first, Last: l.t, Count: s.fails,
 				Evidence: append(append([]Evidence{}, s.ev...), ev)})
 			continue
@@ -455,7 +453,7 @@ func (an *analysis) ssh() {
 		if fp != "" && len(keys) > 0 && !keys[fp] {
 			an.add(Indicator{ID: "login.key-not-authorized-now", Verdict: Suspicious,
 				Title:  "A login used a key that is no longer in any authorized_keys",
-				Detail: fmt.Sprintf("%s logged in from %s with key %s, which no authorized_keys file on this host now contains. Either the key was removed since (which is ordinary) or it was added, used, and removed.", user, ip, fp),
+				Detail: fmt.Sprintf("%s logged in from %s with key %s, which no authorized_keys file on this host now contains. You may have removed an old key. An intruder may also add a key, use it and remove it.", user, ip, fp),
 				First:  l.t, Evidence: []Evidence{ev}})
 		}
 	}
@@ -475,7 +473,7 @@ func (an *analysis) ssh() {
 			ev = append(ev, failed[ip].ev[0])
 		}
 		detail := fmt.Sprintf("%d failed SSH logins from %d addresses, none followed by a success from the same address. "+
-			"Every server reachable from the internet receives these; on its own it shows only that someone tried.", total, len(failed))
+			"Every server reachable from the internet receives these. They show only that someone tried.", total, len(failed))
 		if afterGuessing > 0 {
 			detail = fmt.Sprintf("%d failed SSH logins from %d addresses; %d login(s) later succeeded from a guessing address (see login.after-guessing above).",
 				total, len(failed), afterGuessing)
@@ -487,13 +485,12 @@ func (an *analysis) ssh() {
 
 		// Nearly every failure from one address on the operator's own network
 		// means the guesses arrive through a proxy or a port forward. sshd
-		// and fail2ban see only the proxy, so a ban lands on it and the
-		// attackers behind it are never told apart.
+		// and fail2ban see only the proxy, so a ban lands on it.
 		if p := top[0]; total >= proxiedMinFailures && failed[p].fails*10 >= total*9 && internalAddr(p) {
 			an.add(Indicator{ID: "login.guessing-through-proxy", Verdict: Suspicious,
 				Title: "SSH password guessing arrives through a proxy on your own network",
 				Detail: fmt.Sprintf("%d of %d failed SSH logins came from %s, a private, CGNAT or loopback address. "+
-					"That is a proxy or port forward in front of sshd, and it hides the real sources: fail2ban "+
+					"A proxy or port forward in front of sshd hides the real sources, so fail2ban "+
 					"can only ban the proxy. Rate-limit per source at the proxy, or forward the client address to sshd.",
 					failed[p].fails, total, p),
 				Count: failed[p].fails, First: failed[p].first, Last: failed[p].last, Evidence: failed[p].ev})
@@ -598,8 +595,8 @@ func (an *analysis) fail2ban() {
 	an.add(Indicator{ID: "bans.recorded", Verdict: Attempt,
 		Title: "fail2ban matched failures and banned addresses",
 		Detail: fmt.Sprintf("fail2ban's log records %d matched failures and %d bans (%s). "+
-			"These are counted from the log, which outlives a restart; `fail2ban-client status` counts only since "+
-			"the last one and can read 0 while this does not.", found, bans, strings.Join(names, "; ")),
+			"These are counted from the log. `fail2ban-client status` starts again at 0 when fail2ban restarts, "+
+			"so it can show less.", found, bans, strings.Join(names, "; ")),
 		Count: found, First: first, Last: last, Evidence: ev})
 
 	if len(internalBans) > 0 {
@@ -611,8 +608,8 @@ func (an *analysis) fail2ban() {
 		an.add(Indicator{ID: "bans.internal-address", Verdict: Suspicious,
 			Title: "fail2ban banned an address on your own network",
 			Detail: fmt.Sprintf("fail2ban banned %s, a private, CGNAT or loopback address. When that address is a proxy "+
-				"or port forward, the ban blocks the proxy for everyone while the attackers behind it keep trying, "+
-				"and on any port the jail does not cover they are never blocked at all.", strings.Join(addrs, ", ")),
+				"or port forward, the ban blocks every user behind it. The attackers are not banned "+
+				"themselves and can still reach any port the jail does not cover.", strings.Join(addrs, ", ")),
 			Count: len(addrs), Evidence: internalEv})
 	}
 }
@@ -722,8 +719,8 @@ func (an *analysis) web() {
 	if scanners > 0 {
 		an.add(Indicator{ID: "web.scanning", Verdict: Attempt,
 			Title: "Automated scanning of the web server",
-			Detail: fmt.Sprintf("%d addresses produced %d client errors (4xx) between them; requests for files that are not there, the shape of a vulnerability scanner. "+
-				"On its own it shows only that someone looked.", scanners, probes),
+			Detail: fmt.Sprintf("%d addresses produced %d client errors (4xx) between them. Vulnerability scanners cause these by requesting files that do not exist. "+
+				"They show only that someone looked.", scanners, probes),
 			Count: probes, Evidence: ev})
 	}
 	if len(probeHits) > 0 {
@@ -735,7 +732,7 @@ func (an *analysis) web() {
 		an.add(Indicator{ID: "web.probe-answered", Verdict: Suspicious,
 			Title: "A scanner's request got a successful answer",
 			Detail: fmt.Sprintf("%d requests for paths scanners look for (secrets files, admin panels, path traversal) were answered 2xx. "+
-				"A page that legitimately exists at such a path is harmless; a .env or .git that is served is a leak to check now.", len(probeHits)),
+				"A page you put at such a path is harmless. If a .env file or a .git directory was served, its contents have leaked, so check these first.", len(probeHits)),
 			Count: len(probeHits), First: probeHits[0].t, Last: probeHits[len(probeHits)-1].t, Evidence: ev})
 	}
 	if len(uploads) > 0 {
@@ -747,7 +744,7 @@ func (an *analysis) web() {
 		an.add(Indicator{ID: "web.script-in-upload-dir", Verdict: Compromise,
 			Title: "A script in an upload directory was executed",
 			Detail: fmt.Sprintf("%d requests ran a server-side script (.php and similar) under a directory meant for uploaded files, and got a successful answer. "+
-				"Applications do not keep code there; an uploaded webshell does.", len(uploads)),
+				"Applications do not keep code there, so this is probably an uploaded webshell.", len(uploads)),
 			Count: len(uploads), First: uploads[0].t, Last: uploads[len(uploads)-1].t, Evidence: ev})
 	}
 	if len(largeReqs) > 0 {
@@ -760,7 +757,7 @@ func (an *analysis) web() {
 			ID:       "web.large-request",
 			Verdict:  Suspicious,
 			Title:    "Unusually large POST or PUT requests were recorded",
-			Detail:   fmt.Sprintf("%d POST/PUT requests carried 64 KiB or more and returned 2xx or 5xx. File uploads produce these legitimately; exploit payloads and webshell uploads also stand out by request size.", len(largeReqs)),
+			Detail:   fmt.Sprintf("%d POST/PUT requests carried 64 KiB or more and returned 2xx or 5xx. Ordinary file uploads look like this, and so do exploit payloads and webshell uploads.", len(largeReqs)),
 			Count:    len(largeReqs),
 			First:    largeReqs[0].t,
 			Last:     largeReqs[len(largeReqs)-1].t,
@@ -795,12 +792,12 @@ func (an *analysis) web() {
 			bulkLast = last.t
 		}
 	}
-	// One indicator for all of them: on a site whose visitors download
-	// files, one each would bury everything else in the report.
+	// One indicator for all of them, because a download site would otherwise
+	// fill the report.
 	if len(bulk) > 0 {
 		an.add(Indicator{ID: "web.bulk-export", Verdict: Suspicious,
 			Title: "An address downloaded many exports",
-			Detail: fmt.Sprintf("%d address(es) each made 20 or more successful export or download requests. %s. A person exporting their own work makes a few; a script copying the site makes this many. Where most visitors do it, downloading is what the site is for.",
+			Detail: fmt.Sprintf("%d address(es) each made 20 or more successful export or download requests. %s. A person exporting their own work makes a few, and a script copying the site makes this many. If most visitors do it, downloading is probably what the site is for.",
 				len(bulk), strings.Join(who, "; ")),
 			Count: downloads, First: bulkFirst, Last: bulkLast, Evidence: bulk})
 	}
@@ -831,14 +828,14 @@ func (an *analysis) processes() {
 			if strings.HasPrefix(exe, "/memfd:") {
 				an.add(Indicator{ID: "process.memfd-exec", Verdict: Compromise,
 					Title:    "A process is running directly from anonymous memory (memfd)",
-					Detail:   "Process " + pid + " runs " + exe + ". Executing an ELF binary from an anonymous memory file descriptor (memfd_create) leaves no file on disk and is a standard fileless malware technique.",
+					Detail:   "Process " + pid + " runs " + exe + ". A program started from memory (memfd_create) leaves no file on disk, which malware uses to avoid being found.",
 					Evidence: []Evidence{{Artifact: a.Path, Line: i + 1, Text: l}}})
 				continue
 			}
 			if scratchPath(exe) || strings.HasSuffix(exe, " (deleted)") {
 				an.add(Indicator{ID: "process.exe-unusual", Verdict: Compromise,
 					Title:    "A program is running from a temporary directory or was deleted after it started",
-					Detail:   "Process " + pid + " runs " + exe + ". Installed software runs from where the package put it; a program run from /tmp or /dev/shm, or one deleted while running, is how dropped tools hide.",
+					Detail:   "Process " + pid + " runs " + exe + ". Installed software runs from where its package put it. Intruders run tools from /tmp or /dev/shm, or delete them once started, to hide them.",
 					Evidence: []Evidence{{Artifact: a.Path, Line: i + 1, Text: l}}})
 			}
 		}
@@ -853,7 +850,7 @@ func (an *analysis) processes() {
 			if shellish[prog] {
 				an.add(Indicator{ID: "process.webuser-shell", Verdict: Compromise,
 					Title:    "The web server's account is running a shell or network tool",
-					Detail:   "Account " + f[2] + " is running " + strings.Join(f[4:], " ") + ". A web server does not start shells; a webshell does.",
+					Detail:   "Account " + f[2] + " is running " + strings.Join(f[4:], " ") + ". A web server does not start a shell by itself, but a webshell does.",
 					Evidence: []Evidence{{Artifact: a.Path, Line: i + 1, Text: l}}})
 			}
 		}
@@ -912,8 +909,8 @@ func (an *analysis) audit() {
 		}
 	}
 	if n > 0 {
-		detail := fmt.Sprintf("The audit log recorded %d programs started by a web server account. Unless your web application is known to run programs, "+
-			"these are commands run through it: the first ones an attacker types after a remote-code-execution bug.", n)
+		detail := fmt.Sprintf("The audit log recorded %d programs started by a web server account. Unless your web application runs programs itself, "+
+			"an attacker ran these commands through it.", n)
 		if len(sampleCmds) > 0 {
 			detail += " Recorded command lines: " + strings.Join(sampleCmds, "; ") + "."
 		}
@@ -945,7 +942,7 @@ func (an *analysis) persistence() {
 				if m := dangerousCommand.FindString(t); m != "" {
 					an.add(Indicator{ID: "persistence.download-and-run", Verdict: Compromise,
 						Title:    "A scheduled job or service runs a downloaded or hidden program",
-						Detail:   a.Source + " runs `" + strings.TrimSpace(m) + "`. Piping a download into a shell, decoding base64, opening /dev/tcp or running from /tmp is what an implant's start-up line looks like. Packages do not start this way.",
+						Detail:   a.Source + " runs `" + strings.TrimSpace(m) + "`. Malware starts itself this way: it pipes a download into a shell, decodes base64, opens /dev/tcp or runs from /tmp. Packages do not.",
 						Evidence: []Evidence{{Artifact: a.Path, Line: i + 1, Text: l}}})
 				}
 			}
@@ -954,11 +951,11 @@ func (an *analysis) persistence() {
 	if a, text, ok := an.b.one("preload"); ok && strings.TrimSpace(text) != "" {
 		an.add(Indicator{ID: "persistence.ld-preload", Verdict: Compromise,
 			Title:    "A library is preloaded into every program",
-			Detail:   "/etc/ld.so.preload names " + strings.Join(strings.Fields(text), ", ") + ". Every program on the host loads it first. No distribution uses this file; userland rootkits do.",
+			Detail:   "/etc/ld.so.preload names " + strings.Join(strings.Fields(text), ", ") + ". Every program on the host loads it first. No distribution uses this file, but rootkits do.",
 			Evidence: []Evidence{{Artifact: a.Path, Line: 1, Text: strings.TrimSpace(text)}}})
 	}
 
-	// Recent changes to the places persistence lives.
+	// Recent changes to persistence files.
 	a, text, ok := an.b.one("recent-files")
 	if !ok {
 		return
@@ -985,7 +982,7 @@ func (an *analysis) persistence() {
 		if executesPath(f[0]) && ct.Sub(mt) > 7*24*time.Hour && !ct.Before(an.since) {
 			an.add(Indicator{ID: "file.timestamp-mismatch", Verdict: Suspicious,
 				Title:    "A file's modification time is older than its last change",
-				Detail:   f[0] + " says it was modified " + mt.Format("2006-01-02") + " but its inode changed " + ct.Format("2006-01-02 15:04") + ". Backdating a file with `touch -d` leaves exactly this; so does restoring one from a backup.",
+				Detail:   f[0] + " says it was modified " + mt.Format("2006-01-02") + " but its inode changed " + ct.Format("2006-01-02 15:04") + ". Someone may have set the date back with `touch -d` to hide a change. Restoring a file from a backup looks the same.",
 				Evidence: []Evidence{{Artifact: a.Path, Line: i + 2, Text: l}}})
 		}
 	}
@@ -1063,7 +1060,7 @@ func (an *analysis) integrity() {
 			if ok && owner == "-" && suid[p] {
 				an.add(Indicator{ID: "integrity.setuid-unpackaged", Verdict: Compromise,
 					Title:    "A setuid program no package installed",
-					Detail:   p + " runs as its owner whoever starts it, and no installed package claims it. A setuid copy of a shell left behind is the classic way back to root.",
+					Detail:   p + " runs as its owner whoever starts it, and no installed package owns it. Intruders leave a setuid copy of a shell to become root again later.",
 					Evidence: []Evidence{{Artifact: a.Path, Line: i + 1, Text: l}}})
 			}
 		}
@@ -1087,7 +1084,7 @@ func (an *analysis) integrity() {
 	if len(ev) > 0 {
 		an.add(Indicator{ID: "integrity.package-file-modified", Verdict: Compromise,
 			Title:  "Installed programs no longer match their packages",
-			Detail: fmt.Sprintf("%d programs or libraries have contents different from what their package installed (the package manager's own checksum disagrees). Replacing system binaries is how rootkits hide.", len(ev)),
+			Detail: fmt.Sprintf("%d programs or libraries have contents different from what their package installed according to the package manager's checksums. Rootkits replace system programs to hide themselves.", len(ev)),
 			Count:  len(ev), Evidence: ev})
 	}
 }
@@ -1101,7 +1098,7 @@ func (an *analysis) antiForensics() {
 			if len(f) >= 3 && f[2] == "/dev/null" {
 				an.add(Indicator{ID: "antiforensic.history-disabled", Verdict: Suspicious,
 					Title:    "A shell history is linked to /dev/null",
-					Detail:   f[0] + " points at /dev/null, so nothing typed in that account's shell is kept. Some people do this intentionally; intruders do it routinely.",
+					Detail:   f[0] + " points at /dev/null, so nothing typed in that account's shell is kept. Some people set this up themselves, and intruders often do.",
 					Evidence: []Evidence{{Artifact: a.Path, Line: i + 1, Text: l}}})
 			}
 		}
@@ -1112,7 +1109,7 @@ func (an *analysis) antiForensics() {
 			if len(f) >= 4 && f[3] == "0" && (strings.HasSuffix(f[0], "/wtmp") || strings.HasSuffix(f[0], "/auth.log")) {
 				an.add(Indicator{ID: "antiforensic.log-emptied", Verdict: Suspicious,
 					Title:    "A login record is empty",
-					Detail:   f[0] + " is empty. It is written on every login; an empty one on a host that has been up and used means it was cleared, by rotation just now or by hand.",
+					Detail:   f[0] + " is empty. The system writes to it on every login, so on a host in use it was either rotated a moment ago or cleared by hand.",
 					Evidence: []Evidence{{Artifact: a.Path, Line: i + 2, Text: l}}})
 			}
 		}
@@ -1130,7 +1127,7 @@ var readinessGaps = map[string]string{
 	"forensic.auditd-missing":           "What programs did the web server's account run?",
 	"forensic.service-exec-unaudited":   "What programs did the web server's account run?",
 	"forensic.audit-identity-unaudited": "Who modified accounts, sudo rules, or SSH configuration, and when?",
-	"forensic.time-unsynced":            "Can the times in these logs be trusted and lined up with anyone else's?",
+	"forensic.time-unsynced":            "Can the times in these logs be trusted and compared with other systems' logs?",
 	"forensic.weblog-no-size":           "Did a request carry an unusually large body, as exploit payloads do?",
 	"forensic.no-remote-log":            "If the logs here were edited, is there an untouched copy?",
 	"forensic.docker-log-disabled":      "What happened inside running containers?",
@@ -1160,12 +1157,12 @@ func (an *analysis) gaps() {
 			an.res.Gaps = append(an.res.Gaps, Gap{Question: q, Reason: f.Title, Finding: f.ID})
 		}
 	}
-	// Coverage the logs have, whatever the configuration says.
+	// What the logs cover in fact, whatever the configuration says.
 	if l := an.sshLines(); len(l) == 0 {
 		an.res.Gaps = append(an.res.Gaps, Gap{Question: "Who logged in over SSH, and from where?",
 			Reason: "No SSH log entries were collected for the window: no auth log, and the journal had none."})
 	} else if first := l[0].t; !first.IsZero() && first.Sub(an.since) > 48*time.Hour {
 		an.res.Gaps = append(an.res.Gaps, Gap{Question: "Who logged in over SSH, and from where, across the whole window?",
-			Reason: "The oldest SSH log entry is from " + first.Format("2006-01-02") + "; everything before it was not kept."})
+			Reason: "The oldest SSH log entry is from " + first.Format("2006-01-02") + "; nothing older was kept."})
 	}
 }

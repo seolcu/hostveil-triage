@@ -16,8 +16,7 @@ const (
 	// maxContainers bounds how many running containers we inspect, diff,
 	// or collect logs from during one triage run.
 	maxContainers = 30
-	// maxContainerLogBytes bounds the log bytes kept per container so one
-	// noisy service cannot blow up a triage bundle.
+	// maxContainerLogBytes bounds the log bytes kept per container.
 	maxContainerLogBytes = 4 << 20
 )
 
@@ -63,10 +62,9 @@ func (c *collector) containerRuntime(ctx context.Context) string {
 	return ""
 }
 
-// collectContainersVolatile captures running containers, their runtime
-// security posture (privileged, host namespaces, sensitive mounts),
-// filesystem layer diffs, and running processes inside each container.
-// It returns the discovered container list so phase 3 can collect their logs.
+// collectContainersVolatile records the running containers: their privileges and
+// mounts, the files changed in their writable layer, and their processes. It
+// returns the containers, whose logs phase 3 collects.
 func (c *collector) collectContainersVolatile(ctx context.Context, runtime string) []containerInfo {
 	if runtime == "" {
 		return nil
@@ -254,9 +252,8 @@ func (c *collector) collectContainerTop(ctx context.Context, runtime string, con
 	c.record(a, []byte(b.String()))
 }
 
-// collectContainerLogs gathers bounded logs since the triage window for
-// running containers, so containerized reverse proxies and web apps are
-// analyzed alongside host web logs.
+// collectContainerLogs copies the logs of running containers, so that proxies and
+// web applications in containers are analysed too.
 func (c *collector) collectContainerLogs(ctx context.Context, runtime string, containers []containerInfo) {
 	if runtime == "" || len(containers) == 0 {
 		return

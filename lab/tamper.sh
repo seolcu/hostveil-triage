@@ -9,8 +9,8 @@ O=/root/results/e5; W=/root/w
 rm -rf "$O" "$W"; mkdir -p "$O" "$W"
 
 # A library that hides processes named fxhidden from anything reading /proc
-# through libc, loaded into every program by /etc/ld.so.preload: how
-# libprocesshider and its descendants work.
+# through libc, loaded into every program by /etc/ld.so.preload, as
+# libprocesshider does.
 install -d /usr/local/lib/fx
 cat > "$W/hide.c" <<'C'
 #define _GNU_SOURCE
@@ -51,7 +51,7 @@ ps -e -o comm= | grep -c fxhidden > "$O/ps-sees-hidden" || true
 pgrep -x sleep >/dev/null || true
 sha256sum /bin/sleep | cut -d' ' -f1 > "$O/sleep.sha256"
 
-# Traces of covering tracks.
+# Anti-forensics.
 : > /var/log/wtmp
 ln -sf /dev/null /home/ops/.bash_history
 printf '# nothing\n' > /etc/cron.d/fx-old; touch -d 2024-01-01 /etc/cron.d/fx-old
@@ -69,9 +69,9 @@ verify() { $TRIAGE verify --json "$@" || true; }
 verify --pub-key "$W/analyst.pub" --tsa-ca "$W/tsa-ca.pem" "$B" > "$O/verify-intact.json"
 openssl ts -verify -data "$B/manifest.json" -in "$B/manifest.tsr" -CAfile "$W/tsa-ca.pem" > "$O/openssl.txt" 2>&1 || true
 
-# F1: change an artifact. F2: and fix its hash in the manifest. F3: and sign
-# the new manifest with a key of one's own. F4: and timestamp it with an
-# authority of one's own, which openssl makes in four commands.
+# F1: change an artifact. F2: also fix its hash in the manifest. F3: also sign
+# the new manifest with another key. F4: also timestamp it with a self-made
+# authority.
 edit() { printf 'x' > "$W/x"; chmod 600 "$1/artifacts/files/var/log/auth.log"; cat "$W/x" >> "$1/artifacts/files/var/log/auth.log"; }
 rehash() {
   python3 - "$1" <<'PY'

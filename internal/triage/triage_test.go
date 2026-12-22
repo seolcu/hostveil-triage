@@ -273,11 +273,8 @@ func TestLogTime(t *testing.T) {
 	}
 }
 
-// TestPackagedFilesAreNotBackdatingOrUnpackaged pins the two false
-// positives the first testbed run found on a stock Ubuntu image: dpkg
-// leaves a package's own mtime under the ctime of the install, which reads
-// as backdating, and on merged /usr it records /bin/x for /usr/bin/x, which
-// read as a setuid file no package installed.
+// A stock Ubuntu image has both cases: dpkg keeps a package's own mtime under the
+// ctime of the install, and on merged /usr it records /bin/x for /usr/bin/x.
 func TestPackagedFilesAreNotBackdatingOrUnpackaged(t *testing.T) {
 	h := newFakeHost(t)
 	h.write("/etc/cron.d/e2scrub_all", "30 3 * * 0 root test -e /run/systemd/system || SERVICE_MODE=1 /usr/lib/x86_64-linux-gnu/e2fsprogs/e2scrub_all_cron\n")
@@ -304,9 +301,8 @@ func TestPackagedFilesAreNotBackdatingOrUnpackaged(t *testing.T) {
 	}
 }
 
-// TestSkeletonDotfilesAreNotBackdating pins the second testbed false
-// positive: useradd copies /etc/skel with its original times, so every new
-// account's .bashrc has an old mtime under a new ctime.
+// useradd copies /etc/skel with its original times, so every new account's
+// .bashrc has an old mtime under a new ctime.
 func TestSkeletonDotfilesAreNotBackdating(t *testing.T) {
 	h := newFakeHost(t)
 	h.write("/home/alice/.bashrc", "# ~/.bashrc\n")
@@ -321,10 +317,8 @@ func TestSkeletonDotfilesAreNotBackdating(t *testing.T) {
 }
 
 // Guessing that all arrives from one address on the operator's own network
-// is a proxy in front of sshd, and fail2ban can only ban that proxy. Both
-// halves have to be told to the operator: the concentration in the SSH log,
-// and the ban on an internal address in fail2ban's log, counted from the log
-// because the status counters reset on restart.
+// is a proxy in front of sshd, and fail2ban can only ban that proxy. The report
+// has to say both.
 func TestGuessingThroughAProxyIsNamed(t *testing.T) {
 	h := newFakeHost(t)
 	var auth []string

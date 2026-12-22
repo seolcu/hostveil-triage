@@ -7,8 +7,8 @@ import (
 	"time"
 )
 
-// DiffChange is one forensic state difference between a baseline bundle and
-// a later bundle from the same host.
+// DiffChange is one difference between a baseline bundle and a later one from the
+// same host.
 type DiffChange struct {
 	Category string  `json:"category"` // account, ssh-key, persistence, suid, socket, kernel-module, container, package, preload
 	Action   string  `json:"action"`   // added, removed, modified
@@ -19,7 +19,7 @@ type DiffChange struct {
 	After    string  `json:"after,omitempty"`
 }
 
-// DiffResult summarizes all baseline-vs-current forensic changes.
+// DiffResult holds the changes since the baseline.
 type DiffResult struct {
 	BaselineHost string       `json:"baseline_host"`
 	CurrentHost  string       `json:"current_host"`
@@ -453,11 +453,11 @@ func parseModifiedBinaries(b *bundle) map[string]string {
 func DiffReport(d *DiffResult) string {
 	var b strings.Builder
 	c := d.Counts()
-	fmt.Fprintf(&b, "# Triage baseline diff: %s -> %s\n\n", d.BaselineHost, d.CurrentHost)
+	fmt.Fprintf(&b, "# Changes since the baseline: %s to %s\n\n", d.BaselineHost, d.CurrentHost)
 	fmt.Fprintf(&b, "Baseline: %s (UTC)\nCurrent:  %s (UTC)\n\n",
 		d.BaselineUTC.Format(time.RFC3339), d.CurrentUTC.Format(time.RFC3339))
 	if len(d.Changes) == 0 {
-		b.WriteString("No state changes detected against the baseline.\n")
+		b.WriteString("No changes since the baseline.\n")
 		return b.String()
 	}
 	fmt.Fprintf(&b, "| Verdict | Changes |\n|---|---|\n| compromise | %d |\n| suspicious | %d |\n| info | %d |\n\n",

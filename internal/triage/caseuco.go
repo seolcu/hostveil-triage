@@ -10,9 +10,8 @@ import (
 	"time"
 )
 
-// ExportCASEUCO serializes a triage bundle's chain-of-custody manifest,
-// collected artifacts, MITRE ATT&CK indicators, and correlated attack chains
-// into a CASE 1.3 / UCO 1.3 JSON-LD document.
+// ExportCASEUCO writes a bundle's manifest, artifacts, indicators and attack
+// chains as a CASE 1.3 / UCO 1.3 JSON-LD document.
 func ExportCASEUCO(dir string) ([]byte, error) {
 	res, m, err := Analyze(dir)
 	if err != nil {
