@@ -358,12 +358,26 @@ func loginShells(passwd string) map[string]bool {
 // --- ssh -----------------------------------------------------------------
 
 var (
-	sshRepeat = regexp.MustCompile(`^message repeated (\d+) times: \[ ?(.*?) ?\]\s*$`)
-	// Whoever connects chooses the user name, spaces included. Both patterns
-	// are anchored, and the address is the last "from", which sshd writes.
-	sshFailed   = regexp.MustCompile(`^(?:Failed (?:password|publickey|keyboard-interactive\S*) for (?:invalid user )?(.*)|Invalid user (.*)) from (\S+)(?: .*)?$`)
+	sshRepeat   = regexp.MustCompile(`^message repeated (\d+) times: \[ ?(.*?) ?\]\s*$`)
 	sshAccepted = regexp.MustCompile(`^Accepted (\S+) for (\S+) from (\S+) port \d+(?: ssh2)?(?:: \S+ (SHA256:\S+))?`)
 )
+
+// failedFrom returns the address a failed attempt came from. Whoever connects
+// chooses the user name, spaces included, so the address is the one after the
+// last "from", which sshd writes.
+func failedFrom(msg string) (string, bool) {
+	kind, _, _ := strings.Cut(msg, " for ")
+	if kind != "Failed password" && kind != "Failed publickey" &&
+		!strings.HasPrefix(kind, "Failed keyboard-interactive") && !strings.HasPrefix(msg, "Invalid user ") {
+		return "", false
+	}
+	i := strings.LastIndex(msg, " from ")
+	if i < 0 {
+		return "", false
+	}
+	ip, _, _ := strings.Cut(msg[i+len(" from "):], " ")
+	return ip, ip != ""
+}
 
 // sshMessage returns what sshd logged on a line and how many times. rsyslog
 // folds identical messages into "message repeated 2 times: [ ... ]".
@@ -485,8 +499,7 @@ func (an *analysis) ssh() {
 
 	for _, l := range an.sshLines() {
 		msg, times, _ := sshMessage(l.text)
-		if m := sshFailed.FindStringSubmatch(msg); m != nil {
-			ip := m[3]
+		if ip, ok := failedFrom(msg); ok {
 			s := failed[ip]
 			if s == nil {
 				s = &source{first: l.t}
