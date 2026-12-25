@@ -6,6 +6,7 @@ import (
 	"os"
 	"path/filepath"
 	"strings"
+	"syscall"
 	"testing"
 	"time"
 )
@@ -195,5 +196,26 @@ func TestAnArtifactThatCannotBeReadIsAGap(t *testing.T) {
 	}
 	if res := checkAnalysis(t, dir); !hasGap(res, "What does a.log say?") {
 		t.Errorf("a missing log is not a gap: %v", res.Gaps)
+	}
+}
+
+func TestVerifyDoesNotHangOnAPipe(t *testing.T) {
+	dir := oneArtifactBundle(t, "auth-log", "a.log", []byte("x\n"))
+	p := filepath.Join(dir, "a.log")
+	if err := os.Remove(p); err != nil {
+		t.Fatal(err)
+	}
+	if err := syscall.Mkfifo(p, 0o600); err != nil {
+		t.Skip(err)
+	}
+	done := make(chan VerifyResult, 1)
+	go func() { v, _ := Verify(dir); done <- v }()
+	select {
+	case v := <-done:
+		if v.OK() {
+			t.Errorf("a pipe in place of a log was accepted: %+v", v)
+		}
+	case <-time.After(5 * time.Second):
+		t.Fatal("Verify blocks on a pipe")
 	}
 }
