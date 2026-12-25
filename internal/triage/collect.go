@@ -434,6 +434,80 @@ func (c *collector) files(phase int, name string, patterns ...string) {
 		}
 		c.record(a, data)
 	}
+	if missed := c.missed(patterns...); len(missed) > 0 {
+		c.record(Artifact{Name: name, Path: c.next(name+"-missed", "txt"), Phase: phase, Kind: "file",
+			Source: strings.Join(patterns, " "), Error: summarize(missed)}, nil)
+	}
+}
+
+// missed says which places the patterns cover but glob cannot read:
+// directories without permission, and symlinks, which are never followed.
+func (c *collector) missed(patterns ...string) []string {
+	seen := map[string]bool{}
+	var out []string
+	add := func(p, why string) {
+		if !seen[p] {
+			seen[p] = true
+			out = append(out, p+": "+why)
+		}
+	}
+	for _, pattern := range patterns {
+		dirs, _ := filepath.Glob(c.host(filepath.Dir(pattern)))
+		if len(dirs) == 0 {
+			dirs = []string{c.host(filepath.Dir(pattern))}
+		}
+		for _, dir := range dirs {
+			full := filepath.Join(dir, filepath.Base(pattern))
+			if _, err := os.Lstat(dir); errors.Is(err, fs.ErrPermission) {
+				add(c.rel(dir), "permission denied")
+				continue
+			}
+			if !strings.ContainsAny(filepath.Base(pattern), "*?[") {
+				if _, err := os.Lstat(full); errors.Is(err, fs.ErrPermission) {
+					add(c.rel(full), "permission denied")
+				}
+			} else if _, err := os.ReadDir(dir); errors.Is(err, fs.ErrPermission) {
+				add(c.rel(dir), "permission denied")
+			}
+			matches, _ := filepath.Glob(full)
+			for _, m := range matches {
+				st, err := os.Lstat(m)
+				if err != nil || st.Mode()&fs.ModeSymlink == 0 {
+					continue
+				}
+				if target, err := os.Readlink(m); err == nil && !ordinaryLink(target) {
+					add(c.rel(m), "a symlink to "+target+", not followed")
+				}
+			}
+		}
+	}
+	return out
+}
+
+// ordinaryLink reports whether a symlink is one systemctl makes: to an
+// installed unit, or to /dev/null for a masked one. Container images also link
+// their logs to the standard streams.
+func ordinaryLink(target string) bool {
+	for _, dir := range []string{"/usr/lib/systemd/", "/lib/systemd/", "/etc/systemd/", "/dev/std"} {
+		if strings.HasPrefix(target, dir) && filepath.Clean(target) == target {
+			return true
+		}
+	}
+	return target == "/dev/null"
+}
+
+// summarize joins the first few reasons and counts the rest.
+func summarize(reasons []string) string {
+	const shown = 10
+	if len(reasons) <= shown {
+		return strings.Join(reasons, "; ")
+	}
+	return fmt.Sprintf("%s; and %d more", strings.Join(reasons[:shown], "; "), len(reasons)-shown)
+}
+
+// rel is the host path of a file under the collection root.
+func (c *collector) rel(full string) string {
+	return "/" + strings.TrimPrefix(strings.TrimPrefix(full, filepath.Clean(c.opts.Root)), "/")
 }
 
 // homes lists home directories from /etc/passwd, root's included.
@@ -539,11 +613,15 @@ func (c *collector) walk(phase int, name string, roots []string, keep func(fileS
 		b       strings.Builder
 		matched []string
 		visited int
+		missed  []string
 	)
 	b.WriteString(walkHeader)
 	errTrunc := errors.New("truncated")
 	for _, root := range roots {
 		rst, err := os.Lstat(c.host(root))
+		if err != nil && !errors.Is(err, fs.ErrNotExist) {
+			missed = append(missed, root+": "+reason(err))
+		}
 		if err != nil || !rst.IsDir() {
 			continue
 		}
@@ -553,10 +631,13 @@ func (c *collector) walk(phase int, name string, roots []string, keep func(fileS
 		}
 		dev := rs.dev
 		err = filepath.WalkDir(c.host(root), func(full string, d fs.DirEntry, err error) error {
+			p := c.rel(full)
 			if err != nil {
+				if !errors.Is(err, fs.ErrNotExist) {
+					missed = append(missed, p+": "+reason(err))
+				}
 				return nil
 			}
-			p := "/" + strings.TrimPrefix(strings.TrimPrefix(full, filepath.Clean(c.opts.Root)), "/")
 			if d.IsDir() {
 				if full == c.out || strings.HasPrefix(full+"/", c.out+"/") {
 					return filepath.SkipDir
@@ -580,6 +661,7 @@ func (c *collector) walk(phase int, name string, roots []string, keep func(fileS
 				return nil
 			}
 			if d.IsDir() && st.dev != dev {
+				missed = append(missed, p+": another filesystem, not walked")
 				return filepath.SkipDir
 			}
 			if !d.IsDir() && keep(st, info.Mode()) {
@@ -589,12 +671,22 @@ func (c *collector) walk(phase int, name string, roots []string, keep func(fileS
 			return nil
 		})
 		if errors.Is(err, errTrunc) {
-			a.Error = fmt.Sprintf("stopped after %d entries; the listing is incomplete", maxWalk)
+			missed = append([]string{fmt.Sprintf("stopped after %d entries; the listing is incomplete", maxWalk)}, missed...)
 			break
 		}
 	}
+	a.Error = summarize(missed)
 	c.record(a, []byte(b.String()))
 	return matched
+}
+
+// reason is an error without the path, which holds the collection root.
+func reason(err error) string {
+	var pe *fs.PathError
+	if errors.As(err, &pe) {
+		return pe.Err.Error()
+	}
+	return err.Error()
 }
 
 func (c *collector) stat(phase int, name string, paths ...string) {
@@ -704,6 +796,9 @@ func (c *collector) packageVerify(ctx context.Context, phase int) {
 		c.command(ctx, phase, "pkg-verify", "dpkg", "--verify")
 	case platform.Has(c.opts.Runner, "rpm"):
 		c.command(ctx, phase, "pkg-verify", "rpm", "-Va")
+	default:
+		c.record(Artifact{Name: "pkg-verify", Path: c.next("pkg-verify", "txt"), Phase: phase, Kind: "command",
+			Error: "no dpkg or rpm, so installed files were not checked against their packages"}, nil)
 	}
 }
 

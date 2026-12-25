@@ -3,6 +3,9 @@ package triage
 import (
 	"context"
 	"fmt"
+	"io/fs"
+	"os"
+	"path/filepath"
 	"strings"
 	"testing"
 	"time"
@@ -67,5 +70,47 @@ func TestContainersThatWereNotExaminedAreErrors(t *testing.T) {
 	c.collectContainersVolatile(context.Background(), "docker")
 	if got := artifactError(c, "container-ps"); !strings.Contains(got, "first 30 of 31") {
 		t.Errorf("container limit: %q", got)
+	}
+}
+
+func TestFilesThatCannotBeReadAreErrors(t *testing.T) {
+	h := newFakeHost(t)
+	h.write("/etc/systemd/system/ok.service", "")
+	link := func(target, p string) {
+		t.Helper()
+		if err := os.Symlink(target, filepath.Join(h.root, p)); err != nil {
+			t.Fatal(err)
+		}
+	}
+	link("/usr/lib/systemd/system/ssh.service", "/etc/systemd/system/sshd.service")
+	link("/dev/null", "/etc/systemd/system/masked.service")
+	link("/tmp/x.service", "/etc/systemd/system/linked.service")
+	c := containerCollector(t, h.r)
+	c.opts.Root = h.root
+	c.files(2, "unit", "/etc/systemd/system/*.service", "/etc/absent/*")
+	last := c.artifacts[len(c.artifacts)-1]
+	if want := "/etc/systemd/system/linked.service: a symlink to /tmp/x.service, not followed"; last.Error != want {
+		t.Errorf("symlinks: got %q, want %q", last.Error, want)
+	}
+
+	if os.Geteuid() == 0 {
+		t.Skip("root reads every directory")
+	}
+	ssh := filepath.Join(h.root, "home/alice/.ssh")
+	if err := os.Chmod(ssh, 0); err != nil {
+		t.Fatal(err)
+	}
+	t.Cleanup(func() { _ = os.Chmod(ssh, 0o700) }) //nolint:gosec // G302: a directory, restored for cleanup
+	c.files(2, "authorized_keys", "/home/alice/.ssh/authorized_keys")
+	if got, want := artifactError(c, "authorized_keys"), "/home/alice/.ssh/authorized_keys: permission denied"; got != want {
+		t.Errorf("file: got %q, want %q", got, want)
+	}
+	c.files(2, "keys", "/home/alice/.ssh/*")
+	if got, want := artifactError(c, "keys"), "/home/alice/.ssh: permission denied"; got != want {
+		t.Errorf("directory: got %q, want %q", got, want)
+	}
+	c.walk(2, "suid", []string{"/home"}, func(fileStat, fs.FileMode) bool { return true })
+	if got, want := artifactError(c, "suid"), "/home/alice/.ssh: permission denied"; got != want {
+		t.Errorf("walk: got %q, want %q", got, want)
 	}
 }
