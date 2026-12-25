@@ -248,6 +248,8 @@ func (c *collector) procExe(phase int) {
 	var b strings.Builder
 	var deleted strings.Builder
 	var pidAges strings.Builder
+	var denied int
+	var unhashed []string
 	// ps must have listed any process that was already running when it
 	// started and still is. The extra second covers the rounding of both
 	// clocks. The age comes from the kernel's start time: the mtime of
@@ -262,7 +264,11 @@ func (c *collector) procExe(phase int) {
 		exePath := c.host("/proc/" + e.Name() + "/exe")
 		target, err := os.Readlink(exePath)
 		if err != nil {
-			continue // kernel threads have no exe
+			// Kernel threads have no exe, and a process may have exited.
+			if errors.Is(err, fs.ErrPermission) {
+				denied++
+			}
+			continue
 		}
 		fmt.Fprintf(&b, "%s\t%s\n", e.Name(), target)
 		if e.Name() != selfPID {
@@ -271,18 +277,23 @@ func (c *collector) procExe(phase int) {
 			}
 		}
 		if strings.HasSuffix(target, " (deleted)") || strings.HasPrefix(target, "memfd:") || strings.HasPrefix(target, "/memfd:") {
-			if sum, sz, err := hashFileLimited(exePath, 64<<20); err == nil {
+			if sum, sz, err := hashFileLimited(exePath, maxFileCopy); err == nil {
 				fmt.Fprintf(&deleted, "%s\t%s\t%d\t%s\n", e.Name(), target, sz, sum)
+			} else {
+				unhashed = append(unhashed, "process "+e.Name()+": "+reason(err))
 			}
 		}
+	}
+	if denied > 0 {
+		a.Error = fmt.Sprintf("permission denied for %d processes", denied)
 	}
 	c.record(a, []byte(b.String()))
 	if pidAges.Len() > 0 {
 		pa := Artifact{Name: "proc-pids", Path: c.next("proc-pids", "tsv"), Phase: phase, Kind: "procfs", Source: "/proc/* (running before ps)"}
 		c.record(pa, []byte(pidAges.String()))
 	}
-	if deleted.Len() > 0 {
-		da := Artifact{Name: "proc-deleted-exe", Path: c.next("proc-deleted-exe", "tsv"), Phase: phase, Kind: "procfs", Source: "/proc/*/exe (deleted|memfd sha256)"}
+	if deleted.Len() > 0 || len(unhashed) > 0 {
+		da := Artifact{Error: summarize(unhashed), Name: "proc-deleted-exe", Path: c.next("proc-deleted-exe", "tsv"), Phase: phase, Kind: "procfs", Source: "/proc/*/exe (deleted|memfd sha256)"}
 		c.record(da, []byte(deleted.String()))
 	}
 }
@@ -330,17 +341,26 @@ func (c *collector) processAge(pid string, uptime time.Duration) (time.Duration,
 // variables may hold secrets.
 func (c *collector) procLDPreload(phase int) {
 	entries, err := os.ReadDir(c.host("/proc"))
-	if err != nil {
-		return
-	}
 	var b strings.Builder
+	var missed []string
+	if err != nil {
+		missed = append(missed, reason(err))
+	}
+	denied := 0
 	for _, e := range entries {
 		if _, err := strconv.Atoi(e.Name()); err != nil {
 			continue
 		}
-		data, err := readFileLimited(c.host("/proc/"+e.Name()+"/environ"), 64<<10)
-		if err != nil || len(data) == 0 {
+		data, err := readFileLimited(c.host("/proc/"+e.Name()+"/environ"), maxEnviron)
+		switch {
+		case errors.Is(err, fs.ErrPermission):
+			denied++
 			continue
+		case errors.Is(err, errTooLarge):
+			missed = append(missed, "process "+e.Name()+": "+err.Error())
+			continue
+		case err != nil:
+			continue // the process exited
 		}
 		for _, kv := range strings.Split(string(data), "\x00") {
 			if val, ok := strings.CutPrefix(kv, "LD_PRELOAD="); ok && strings.TrimSpace(val) != "" {
@@ -348,21 +368,35 @@ func (c *collector) procLDPreload(phase int) {
 			}
 		}
 	}
-	if b.Len() > 0 {
-		a := Artifact{Name: "proc-ld-preload", Path: c.next("proc-ld-preload", "tsv"), Phase: phase, Kind: "procfs", Source: "/proc/*/environ (LD_PRELOAD only)"}
+	if denied > 0 {
+		missed = append(missed, fmt.Sprintf("permission denied for %d processes", denied))
+	}
+	if b.Len() > 0 || len(missed) > 0 {
+		a := Artifact{Error: summarize(missed), Name: "proc-ld-preload", Path: c.next("proc-ld-preload", "tsv"), Phase: phase, Kind: "procfs", Source: "/proc/*/environ (LD_PRELOAD only)"}
 		c.record(a, []byte(b.String()))
 	}
 }
 
+// maxEnviron is above the 6 MiB Linux allows for arguments and environment.
+const maxEnviron = 8 << 20
+
+var errTooLarge = errors.New("larger than the collection limit")
+
+// readFileLimited fails on a file over limit, because a cut one looks complete.
 func readFileLimited(path string, limit int64) ([]byte, error) {
 	f, err := os.Open(path) //nolint:gosec // procfs path under configured root
 	if err != nil {
 		return nil, err
 	}
 	defer func() { _ = f.Close() }()
-	return io.ReadAll(io.LimitReader(f, limit))
+	b, err := io.ReadAll(io.LimitReader(f, limit+1))
+	if err == nil && int64(len(b)) > limit {
+		return nil, errTooLarge
+	}
+	return b, err
 }
 
+// hashFileLimited fails on a file over limit: the hash of a part matches nothing.
 func hashFileLimited(path string, limit int64) (string, int64, error) {
 	f, err := os.Open(path) //nolint:gosec // procfs exe path under configured root
 	if err != nil {
@@ -370,9 +404,12 @@ func hashFileLimited(path string, limit int64) (string, int64, error) {
 	}
 	defer func() { _ = f.Close() }()
 	h := sha256.New()
-	n, err := io.Copy(h, io.LimitReader(f, limit))
+	n, err := io.Copy(h, io.LimitReader(f, limit+1))
 	if err != nil {
 		return "", 0, err
+	}
+	if n > limit {
+		return "", 0, errTooLarge
 	}
 	return hex.EncodeToString(h.Sum(nil)), n, nil
 }

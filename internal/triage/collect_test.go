@@ -2,6 +2,7 @@ package triage
 
 import (
 	"context"
+	"errors"
 	"fmt"
 	"io/fs"
 	"os"
@@ -100,7 +101,7 @@ func TestFilesThatCannotBeReadAreErrors(t *testing.T) {
 	if err := os.Chmod(ssh, 0); err != nil {
 		t.Fatal(err)
 	}
-	t.Cleanup(func() { _ = os.Chmod(ssh, 0o700) }) //nolint:gosec // G302: a directory, restored for cleanup
+	t.Cleanup(func() { _ = os.Chmod(ssh, 0o700) })
 	c.files(2, "authorized_keys", "/home/alice/.ssh/authorized_keys")
 	if got, want := artifactError(c, "authorized_keys"), "/home/alice/.ssh/authorized_keys: permission denied"; got != want {
 		t.Errorf("file: got %q, want %q", got, want)
@@ -112,5 +113,40 @@ func TestFilesThatCannotBeReadAreErrors(t *testing.T) {
 	c.walk(2, "suid", []string{"/home"}, func(fileStat, fs.FileMode) bool { return true })
 	if got, want := artifactError(c, "suid"), "/home/alice/.ssh: permission denied"; got != want {
 		t.Errorf("walk: got %q, want %q", got, want)
+	}
+}
+
+func TestProcessesThatCannotBeReadAreErrors(t *testing.T) {
+	h := newFakeHost(t)
+	h.write("/proc/10/environ", "PAD="+strings.Repeat("x", 100<<10)+"\x00LD_PRELOAD=/tmp/x.so\x00")
+	c := containerCollector(t, h.r)
+	c.opts.Root = h.root
+	c.procLDPreload(1)
+	if len(c.artifacts) != 1 || c.artifacts[0].Error != "" || c.artifacts[0].Size == 0 {
+		t.Errorf("a variable after 64 KiB of environment was missed: %+v", c.artifacts)
+	}
+
+	big := filepath.Join(h.root, "big")
+	h.write("/big", "0123456789")
+	if _, err := readFileLimited(big, 9); !errors.Is(err, errTooLarge) {
+		t.Errorf("a cut file was returned: %v", err)
+	}
+	if _, _, err := hashFileLimited(big, 9); !errors.Is(err, errTooLarge) {
+		t.Errorf("a cut file was hashed: %v", err)
+	}
+	if _, n, err := hashFileLimited(big, 10); err != nil || n != 10 {
+		t.Errorf("a file at the limit: %d bytes, %v", n, err)
+	}
+
+	if os.Geteuid() == 0 {
+		t.Skip("root reads every process")
+	}
+	if err := os.Chmod(filepath.Join(h.root, "proc/10/environ"), 0); err != nil {
+		t.Fatal(err)
+	}
+	c.artifacts = nil
+	c.procLDPreload(1)
+	if got, want := artifactError(c, "proc-ld-preload"), "permission denied for 1 processes"; got != want {
+		t.Errorf("got %q, want %q", got, want)
 	}
 }
