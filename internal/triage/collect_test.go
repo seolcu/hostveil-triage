@@ -244,3 +244,23 @@ func TestAPartialProcessListHidesNothing(t *testing.T) {
 		}
 	}
 }
+
+func TestAFailureWithOutputIsReported(t *testing.T) {
+	h := newFakeHost(t)
+	c := containerCollector(t, h.r)
+	argv := []string{"docker", "logs", "--since", c.since.UTC().Format(time.RFC3339), "id1"}
+	h.r.Script("Error response from daemon: configured logging driver does not support reading\n", argv...)
+	h.r.Fail(platformtest.ExitStatus(1), argv...)
+	c.collectContainerLogs(context.Background(), "docker", []containerInfo{{ID: "id1", Name: "web"}})
+
+	h.r.Script("sudo: /usr/bin/sudo\n", "dpkg", "-S", "/usr/bin/sudo")
+	h.r.Fail(platformtest.ExitStatus(2), "dpkg", "-S", "/usr/bin/su")
+	c.packageOwners(context.Background(), 2, []string{"/usr/bin/sudo", "/usr/bin/su"})
+
+	report := Report(&Result{}, &Manifest{Artifacts: c.artifacts})
+	for _, want := range []string{"docker logs failed: exit status 1", "stopped at /usr/bin/su: exit status 2"} {
+		if !strings.Contains(report, want) {
+			t.Errorf("the report does not list %q", want)
+		}
+	}
+}

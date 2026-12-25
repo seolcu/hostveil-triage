@@ -294,7 +294,9 @@ func (c *collector) collectContainerLogs(ctx context.Context, runtime string, co
 		out, err := c.opts.Runner.RunCombined(cctx, runtime, "logs", "--since", sinceArg, ci.ID)
 		cancel()
 		if err != nil {
-			a.Error = err.Error()
+			// The output then holds the runtime's own message, so a bare exit
+			// status would pass for an ordinary answer in the report.
+			a.Error = runtime + " logs failed: " + err.Error()
 		}
 		if len(out) > maxContainerLogBytes {
 			// Keep the most recent tail up to the cap, starting at a line boundary.

@@ -825,7 +825,7 @@ func (c *collector) packageOwners(ctx context.Context, phase int, paths []string
 		seen[p] = true
 		owner, err := ask(p)
 		if err != nil {
-			a.Error = err.Error()
+			a.Error = "stopped at " + p + ": " + err.Error()
 			break
 		}
 		// On a merged-/usr system dpkg still records many files under the
@@ -833,7 +833,7 @@ func (c *collector) packageOwners(ctx context.Context, phase int, paths []string
 		if alias := unmergedPath(p); owner == "-" && alias != "" {
 			owner, err = ask(alias)
 			if err != nil {
-				a.Error = err.Error()
+				a.Error = "stopped at " + p + ": " + err.Error()
 				break
 			}
 		}
