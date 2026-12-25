@@ -219,3 +219,24 @@ func TestVerifyDoesNotHangOnAPipe(t *testing.T) {
 		t.Fatal("Verify blocks on a pipe")
 	}
 }
+
+func TestVerifyDoesNotPassADirectoryItCannotList(t *testing.T) {
+	if os.Geteuid() == 0 {
+		t.Skip("root lists every directory")
+	}
+	dir := oneArtifactBundle(t, "auth-log", "a.log", []byte("x\n"))
+	closed := filepath.Join(dir, "closed")
+	if err := os.Mkdir(closed, 0o700); err != nil {
+		t.Fatal(err)
+	}
+	if err := os.WriteFile(filepath.Join(closed, "planted"), nil, 0o600); err != nil {
+		t.Fatal(err)
+	}
+	if err := os.Chmod(closed, 0); err != nil {
+		t.Fatal(err)
+	}
+	t.Cleanup(func() { _ = os.Chmod(closed, 0o700) }) //nolint:gosec // a directory needs its execute bit
+	if v, err := Verify(dir); err == nil && v.OK() {
+		t.Error("a bundle holding a directory that could not be listed was verified")
+	}
+}
