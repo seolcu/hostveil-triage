@@ -247,18 +247,25 @@ func Report(res *Result, m *Manifest) string {
 		"Check it again with `hostveil triage verify <this directory>`, and compare the manifest's own SHA-256 with the one recorded when it was collected.\n")
 	var failed []string
 	for _, a := range m.Artifacts {
-		if a.Error != "" && a.Kind != "command" {
-			failed = append(failed, a.Path+": "+a.Error)
+		if a.Error != "" && !ordinaryExit(a) {
+			failed = append(failed, a.Path+": "+oneLine(a.Error))
 		}
 	}
 	if len(failed) > 0 {
 		sort.Strings(failed)
-		b.WriteString("\nCould not collect:\n\n")
+		b.WriteString("\nCould not collect, or collected only in part:\n\n")
 		for _, f := range failed {
 			fmt.Fprintf(&b, "- %s\n", f)
 		}
 	}
 	return b.String()
+}
+
+// ordinaryExit reports whether a command answered and exited non-zero, as
+// dpkg --verify does when a file differs. Without output, or without an exit
+// status (a timeout, a missing tool), the question was not answered.
+func ordinaryExit(a Artifact) bool {
+	return a.Kind == "command" && a.Size > 0 && strings.HasPrefix(a.Error, "exit status ")
 }
 
 var oneLineReplacer = strings.NewReplacer("\r\n", " ", "\r", " ", "\n", " ", "`", "'")
