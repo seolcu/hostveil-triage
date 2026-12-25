@@ -34,6 +34,7 @@ type bundle struct {
 	dir     string
 	realDir string
 	m       Manifest
+	unread  map[string]string // artifact path -> why its text is missing or cut
 }
 
 func openBundle(dir string) (*bundle, error) {
@@ -53,7 +54,7 @@ func openBundle(dir string) (*bundle, error) {
 	if err := json.Unmarshal(b, &m); err != nil {
 		return nil, fmt.Errorf("manifest.json: %w", err)
 	}
-	bun := &bundle{dir: absDir, realDir: realDir, m: m}
+	bun := &bundle{dir: absDir, realDir: realDir, m: m, unread: map[string]string{}}
 	for _, a := range m.Artifacts {
 		if _, err := bun.artifactPath(a.Path); err != nil {
 			return nil, fmt.Errorf("manifest.json: %w", err)
@@ -161,23 +162,38 @@ func (b *bundle) one(name string) (Artifact, string, bool) {
 	return as[0], b.text(as[0]), true
 }
 
-// text reads an artifact, decompressing a rotated .gz log.
+// text reads an artifact, decompressing a rotated .gz log. What it cannot read
+// in full goes into unread, which gaps reports.
 func (b *bundle) text(a Artifact) string {
 	full, err := b.artifactPath(a.Path)
 	if err != nil {
+		b.unread[a.Path] = err.Error()
 		return ""
 	}
 	data, err := platform.ReadFileNoFollow(full, maxFileCopy)
 	if err != nil {
+		b.unread[a.Path] = err.Error()
 		return ""
 	}
-	if strings.HasSuffix(a.Path, ".gz") {
+	switch ext := path.Ext(a.Path); ext {
+	case ".xz", ".bz2", ".zst":
+		b.unread[a.Path] = ext + " files are not decompressed"
+		return ""
+	case ".gz":
 		zr, err := gzip.NewReader(bytes.NewReader(data))
 		if err != nil {
+			b.unread[a.Path] = err.Error()
 			return ""
 		}
 		defer func() { _ = zr.Close() }()
-		out, _ := io.ReadAll(io.LimitReader(zr, maxGzipDecompress))
+		out, err := io.ReadAll(io.LimitReader(zr, maxGzipDecompress+1))
+		if err != nil {
+			b.unread[a.Path] = "read only in part: " + err.Error()
+		}
+		if len(out) > maxGzipDecompress {
+			out = out[:maxGzipDecompress]
+			b.unread[a.Path] = fmt.Sprintf("only the first %d MiB were read", maxGzipDecompress>>20)
+		}
 		return string(out)
 	}
 	return string(data)
@@ -401,12 +417,17 @@ type located struct {
 
 // sshLines prefers the auth log files and falls back to the journal, which
 // on most hosts carries the same events; reading both would count every
-// attempt twice.
+// attempt twice. An auth log left over from before a move to the journal has
+// no entries in the window.
 func (an *analysis) sshLines() []located {
-	src := an.b.all("auth-log")
-	if len(src) == 0 {
-		src = an.b.all("journal-sshd")
+	if out := an.sshLinesIn("auth-log"); len(out) > 0 {
+		return out
 	}
+	return an.sshLinesIn("journal-sshd")
+}
+
+func (an *analysis) sshLinesIn(name string) []located {
+	src := an.b.all(name)
 	var out []located
 	for _, a := range src {
 		for i, l := range lines(an.b.text(a)) {
@@ -1183,6 +1204,62 @@ var readinessGaps = map[string]string{
 // or finish.
 const readinessQuestion = "Which logs does this host not keep?"
 
+// collectionGaps maps each artifact the rules read to the question that stays
+// open when its collection failed.
+var collectionGaps = map[string]string{
+	"ps":           "Is a process hidden, or is the web server's account running a shell?",
+	"proc-exe":     "Is a program running from a temporary directory or from memory?",
+	"ss":           "Does a shell hold a connection to another host?",
+	"lsmod":        "Is a kernel module hidden?",
+	"sys-modules":  "Is a kernel module hidden?",
+	"bpftool-prog": "Do eBPF programs hook the kernel?",
+	"pkg-owner":    "Which setuid and start-up files came from no package?",
+	"pkg-verify":   "Were installed programs replaced?",
+	"suid":         "Which setuid programs are on this host?",
+	"recent-files": "Which files changed recently?",
+}
+
+// collection reports what the bundle lacks or the analysis could not read, so
+// that a rule without its input does not look like one that found nothing.
+func (an *analysis) collection() {
+	seen := map[string]bool{}
+	var logs []string
+	for _, a := range an.b.m.Artifacts {
+		reason := a.Error
+		if reason == "" {
+			reason = an.b.unread[a.Path]
+		}
+		if reason == "" {
+			continue
+		}
+		if a.Kind == "file" || strings.HasSuffix(a.Name, "-log") {
+			src := a.Source
+			if src == "" {
+				src = a.Path
+			}
+			logs = append(logs, src+" ("+reason+")")
+			continue
+		}
+		q, ok := collectionGaps[a.Name]
+		// dpkg --verify exits non-zero when it lists a changed file, so a
+		// command that printed something gave its answer.
+		if !ok || seen[q] || (a.Kind == "command" && a.Size > 0 && a.Name != "pkg-owner" && an.b.unread[a.Path] == "") {
+			continue
+		}
+		seen[q] = true
+		an.res.Gaps = append(an.res.Gaps, Gap{Question: q, Reason: "The " + a.Name + " evidence is missing or incomplete: " + reason + "."})
+	}
+	if len(logs) == 0 {
+		return
+	}
+	more := ""
+	if n := len(logs) - 10; n > 0 {
+		logs, more = logs[:10], fmt.Sprintf("; and %d more", n)
+	}
+	an.res.Gaps = append(an.res.Gaps, Gap{Question: "What do the files that could not be read contain?",
+		Reason: strings.Join(logs, "; ") + more + "."})
+}
+
 func (an *analysis) gaps() {
 	for _, a := range an.b.m.Artifacts {
 		if a.Name == "readiness" && a.Error != "" {
@@ -1203,6 +1280,7 @@ func (an *analysis) gaps() {
 			an.res.Gaps = append(an.res.Gaps, Gap{Question: q, Reason: f.Title, Finding: f.ID})
 		}
 	}
+	an.collection()
 	// What the logs cover in fact, whatever the configuration says.
 	if l := an.sshLines(); len(l) == 0 {
 		an.res.Gaps = append(an.res.Gaps, Gap{Question: "Who logged in over SSH, and from where?",

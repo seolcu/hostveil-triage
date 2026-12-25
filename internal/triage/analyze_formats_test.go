@@ -126,3 +126,31 @@ func TestTheReportShowsControlCharactersInsteadOfSendingThem(t *testing.T) {
 		}
 	}
 }
+
+func TestEvidenceThatCouldNotBeReadIsAGap(t *testing.T) {
+	res := analyzeFiles(t, []Artifact{
+		{Name: "ss", Path: "a/ss", Kind: "command", Error: "ss is not installed"},
+		{Name: "pkg-verify", Path: "a/verify", Kind: "command", Size: 9, Error: "exit status 1"},
+		{Name: "auth-log", Path: "a/messages-1.xz", Kind: "file", Source: "/var/log/secure-20261018.xz"},
+		{Name: "web-log", Path: "a/access.log.2.gz", Kind: "file", Source: "/var/log/nginx/access.log.2.gz"},
+		{Name: "journal-sshd", Path: "a/journal", Kind: "command"},
+	}, map[string]string{
+		"a/verify": "missing /x\n", "a/messages-1.xz": "\xfd7zXZ", "a/access.log.2.gz": "not gzip",
+		"a/journal": "2026-10-20T10:00:00+0900 host sshd[9]: Failed password for root from 203.0.113.9 port 4000 ssh2\n",
+	})
+	var all strings.Builder
+	for _, g := range res.Gaps {
+		all.WriteString(g.Question + " " + g.Reason + "\n")
+	}
+	for _, want := range []string{"ss is not installed", "secure-20261018.xz", "access.log.2.gz"} {
+		if !strings.Contains(all.String(), want) {
+			t.Errorf("no gap names %s: %s", want, all.String())
+		}
+	}
+	if strings.Contains(all.String(), "pkg-verify") {
+		t.Errorf("an ordinary non-zero exit was reported as a gap: %s", all.String())
+	}
+	if findIndicator(res, "login.guessing") == nil {
+		t.Error("the journal was not read when the auth log had no entries")
+	}
+}
