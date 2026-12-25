@@ -83,3 +83,29 @@ func TestDatedRotationsAreReadOldestFirst(t *testing.T) {
 		}
 	}
 }
+
+func sshResult(t *testing.T, log string) *Result {
+	t.Helper()
+	return analyzeFiles(t, []Artifact{{Name: "auth-log", Path: "a/auth.log", Source: "/var/log/auth.log"}},
+		map[string]string{"a/auth.log": log})
+}
+
+func TestAUserNameCannotForgeALoginOrAnAddress(t *testing.T) {
+	res := sshResult(t, "Oct 20 10:00:00 host sshd[9]: Invalid user Accepted password for root from 192.0.2.1 port 1 from 203.0.113.9 port 4000\n"+
+		"Oct 20 10:00:01 host sudo[8]:   alice : COMMAND=/bin/echo sshd[1]: Accepted password for root from 192.0.2.1 port 1 ssh2\n")
+	if in := findIndicator(res, "login.password"); in != nil {
+		t.Errorf("a user name was read as a login: %+v", in)
+	}
+	if len(res.Timeline) != 1 || !strings.Contains(res.Timeline[0].What, "203.0.113.9") {
+		t.Errorf("the failure was not put down to the connecting address: %+v", res.Timeline)
+	}
+}
+
+func TestRepeatedAndKeyboardInteractiveFailuresCount(t *testing.T) {
+	res := sshResult(t, "Oct 20 10:00:00 host sshd-session[9]: Failed keyboard-interactive/pam for root from 203.0.113.9 port 4000 ssh2\n"+
+		"Oct 20 10:00:05 host sshd[9]: message repeated 5 times: [ Failed password for root from 203.0.113.9 port 4000 ssh2]\n"+
+		"Oct 20 10:00:09 host sshd[9]: Accepted password for root from 203.0.113.9 port 4000 ssh2\n")
+	if in := findIndicator(res, "login.after-guessing"); in == nil || in.Count != 6 {
+		t.Errorf("want 6 failures before the login, got %+v", in)
+	}
+}

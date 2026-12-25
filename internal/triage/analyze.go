@@ -341,9 +341,30 @@ func loginShells(passwd string) map[string]bool {
 // --- ssh -----------------------------------------------------------------
 
 var (
-	sshFailed   = regexp.MustCompile(`(?:Failed (?:password|publickey) for (?:invalid user )?(\S+)|Invalid user (\S*)) from (\S+)`)
-	sshAccepted = regexp.MustCompile(`Accepted (\S+) for (\S+) from (\S+) port \d+(?: ssh2)?(?:: \S+ (SHA256:\S+))?`)
+	// The program name must come before the first ": ", so that text another
+	// program logged is not read as sshd's.
+	sshTag    = regexp.MustCompile(`^(?:[^:]|:\S)*?\bsshd(?:-\w+)?(?:\[\d+\])?: (.*)$`)
+	sshRepeat = regexp.MustCompile(`^message repeated (\d+) times: \[ ?(.*?) ?\]\s*$`)
+	// Whoever connects chooses the user name, spaces included. Both patterns
+	// are anchored, and the address is the last "from", which sshd writes.
+	sshFailed   = regexp.MustCompile(`^(?:Failed (?:password|publickey|keyboard-interactive\S*) for (?:invalid user )?(.*)|Invalid user (.*)) from (\S+)(?: .*)?$`)
+	sshAccepted = regexp.MustCompile(`^Accepted (\S+) for (\S+) from (\S+) port \d+(?: ssh2)?(?:: \S+ (SHA256:\S+))?`)
 )
+
+// sshMessage returns what sshd logged on a line and how many times. rsyslog
+// folds identical messages into "message repeated 2 times: [ ... ]".
+func sshMessage(line string) (msg string, n int, ok bool) {
+	m := sshTag.FindStringSubmatch(line)
+	if m == nil {
+		return "", 0, false
+	}
+	if r := sshRepeat.FindStringSubmatch(m[1]); r != nil {
+		if n, err := strconv.Atoi(r[1]); err == nil && n > 0 && n < 1<<20 {
+			return r[2], n, true
+		}
+	}
+	return m[1], 1, true
+}
 
 // logTime reads the timestamp at the start of a syslog or journal line:
 // RFC 3339 (rsyslog's default on current Debian and Ubuntu, and
@@ -389,7 +410,7 @@ func (an *analysis) sshLines() []located {
 	var out []located
 	for _, a := range src {
 		for i, l := range lines(an.b.text(a)) {
-			if !strings.Contains(l, "sshd") {
+			if _, _, ok := sshMessage(l); !ok {
 				continue
 			}
 			t := logTime(l, an.now, an.loc)
@@ -432,7 +453,8 @@ func (an *analysis) ssh() {
 	keys := an.authorizedFingerprints()
 
 	for _, l := range an.sshLines() {
-		if m := sshFailed.FindStringSubmatch(l.text); m != nil {
+		msg, times, _ := sshMessage(l.text)
+		if m := sshFailed.FindStringSubmatch(msg); m != nil {
 			ip := m[3]
 			s := failed[ip]
 			if s == nil {
@@ -440,9 +462,9 @@ func (an *analysis) ssh() {
 				failed[ip] = s
 				an.event(l.t, "ssh", "first failed login from "+ip, l.art.Path)
 			}
-			s.fails++
+			s.fails += times
 			s.last = l.t
-			total++
+			total += times
 			if firstFail.IsZero() {
 				firstFail = l.t
 			}
@@ -452,7 +474,7 @@ func (an *analysis) ssh() {
 			}
 			continue
 		}
-		m := sshAccepted.FindStringSubmatch(l.text)
+		m := sshAccepted.FindStringSubmatch(msg)
 		if m == nil {
 			continue
 		}
