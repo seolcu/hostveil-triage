@@ -225,7 +225,9 @@ func TestAFailedSealSaysTheBundleIsComplete(t *testing.T) {
 
 func TestAPartialProcessListHidesNothing(t *testing.T) {
 	const argv = "ps -eo pid=,ppid=,user:32=,etimes=,args="
-	for _, failed := range []bool{false, true} {
+	for _, psErr := range []error{nil, platformtest.ExitStatus(1), errors.New("ps did not respond within 10m0s")} {
+		_, exited := psErr.(platformtest.ExitStatus)
+		failed := psErr != nil && !exited
 		h := newFakeHost(t)
 		h.write("/proc/uptime", "1000.00 1000.00\n")
 		h.write("/proc/99999999/stat", "99999999 (x) S"+strings.Repeat(" 1", 30)+"\n")
@@ -233,12 +235,12 @@ func TestAPartialProcessListHidesNothing(t *testing.T) {
 			t.Fatal(err)
 		}
 		h.r.Script("1 0 root 1000 init\n", argv)
-		if failed {
-			h.r.Fail(errors.New("ps did not respond within 10m0s"), argv)
+		if psErr != nil {
+			h.r.Fail(psErr, argv)
 		}
 		res, _, _ := h.run()
 		if _, hidden := verdicts(res)["process.hidden-pid"]; hidden == failed {
-			t.Errorf("ps failed %v: hidden process reported %v", failed, hidden)
+			t.Errorf("ps error %v: hidden process reported %v", psErr, hidden)
 		}
 	}
 }

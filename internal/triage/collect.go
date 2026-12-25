@@ -290,10 +290,11 @@ func (c *collector) procExe(phase int) {
 	}
 	c.record(a, []byte(b.String()))
 	// Against a listing that ps did not finish, every missing process would
-	// look hidden.
+	// look hidden. A ps that answered and then exited non-zero still counts,
+	// or a replaced ps could switch the comparison off.
 	psFailed := false
 	for _, done := range c.artifacts {
-		psFailed = psFailed || done.Name == "ps" && done.Error != ""
+		psFailed = psFailed || done.Name == "ps" && done.Error != "" && !ordinaryExit(done)
 	}
 	if pidAges.Len() > 0 && !psFailed {
 		pa := Artifact{Name: "proc-pids", Path: c.next("proc-pids", "tsv"), Phase: phase, Kind: "procfs", Source: "/proc/* (running before ps)"}
