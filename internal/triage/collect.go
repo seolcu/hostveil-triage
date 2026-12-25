@@ -123,10 +123,10 @@ func Collect(ctx context.Context, opts Options) (*Manifest, error) {
 	c.files(2, "authorized_keys", c.homeGlobs(".ssh/authorized_keys", ".ssh/authorized_keys2")...)
 	c.homeLinks(2)
 	c.command(ctx, 2, "auditctl", "auditctl", "-l")
-	recent := c.walk(2, "recent-files", recentRoots, func(st fileStat, _ fs.FileMode) bool {
+	recent := c.walk(ctx, 2, "recent-files", recentRoots, func(st fileStat, _ fs.FileMode) bool {
 		return !st.mtime.Before(c.since) || !st.ctime.Before(c.since)
 	})
-	suid := c.walk(2, "suid", suidRoots, func(_ fileStat, m fs.FileMode) bool {
+	suid := c.walk(ctx, 2, "suid", suidRoots, func(_ fileStat, m fs.FileMode) bool {
 		return m&fs.ModeSetuid != 0 && m.IsRegular()
 	})
 	// A package installing a file leaves its archive's old mtime under a new
@@ -581,11 +581,15 @@ func (c *collector) homeGlobs(rels ...string) []string {
 func (c *collector) homeLinks(phase int) {
 	a := Artifact{Name: "history-links", Path: c.next("history-links", "tsv"), Phase: phase, Kind: "walk"}
 	var b strings.Builder
+	var missed []string
 	for _, h := range c.homes() {
 		for _, f := range []string{".bash_history", ".zsh_history", ".ash_history", ".mysql_history"} {
 			p := filepath.Join(h, f)
 			st, err := os.Lstat(c.host(p))
 			if err != nil {
+				if !errors.Is(err, fs.ErrNotExist) {
+					missed = append(missed, p+": "+reason(err))
+				}
 				continue
 			}
 			target := ""
@@ -595,6 +599,7 @@ func (c *collector) homeLinks(phase int) {
 			fmt.Fprintf(&b, "%s\t%d\t%s\n", p, st.Size(), target)
 		}
 	}
+	a.Error = summarize(missed)
 	c.record(a, []byte(b.String()))
 }
 
@@ -644,7 +649,7 @@ func walkRow(p string, st fileStat, m fs.FileMode) string {
 
 // walk lists files under roots that keep matches, without crossing into
 // another filesystem from each root. It returns the matching host paths.
-func (c *collector) walk(phase int, name string, roots []string, keep func(fileStat, fs.FileMode) bool) []string {
+func (c *collector) walk(ctx context.Context, phase int, name string, roots []string, keep func(fileStat, fs.FileMode) bool) []string {
 	a := Artifact{Name: name, Path: c.next(name, "tsv"), Phase: phase, Kind: "walk", Source: strings.Join(roots, " ")}
 	var (
 		b       strings.Builder
@@ -685,6 +690,9 @@ func (c *collector) walk(phase int, name string, roots []string, keep func(fileS
 					}
 				}
 			}
+			if ctx.Err() != nil {
+				return ctx.Err()
+			}
 			visited++
 			if visited > maxWalk {
 				return errTrunc
@@ -712,6 +720,9 @@ func (c *collector) walk(phase int, name string, roots []string, keep func(fileS
 			break
 		}
 	}
+	if ctx.Err() != nil {
+		missed = append([]string{"interrupted; the listing is incomplete"}, missed...)
+	}
 	a.Error = summarize(missed)
 	c.record(a, []byte(b.String()))
 	return matched
@@ -729,16 +740,21 @@ func reason(err error) string {
 func (c *collector) stat(phase int, name string, paths ...string) {
 	a := Artifact{Name: name, Path: c.next(name, "tsv"), Phase: phase, Kind: "walk", Source: strings.Join(paths, " ")}
 	var b strings.Builder
+	var missed []string
 	b.WriteString(walkHeader)
 	for _, p := range paths {
 		info, err := os.Lstat(c.host(p))
 		if err != nil {
+			if !errors.Is(err, fs.ErrNotExist) {
+				missed = append(missed, p+": "+reason(err))
+			}
 			continue
 		}
 		if st, ok := statOf(info); ok {
 			b.WriteString(walkRow(p, st, info.Mode()))
 		}
 	}
+	a.Error = summarize(missed)
 	c.record(a, []byte(b.String()))
 }
 

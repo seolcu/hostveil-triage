@@ -34,6 +34,11 @@ func Run(ctx context.Context, opts Options) (*Result, *Manifest, string, error) 
 	if err := writeManifest(opts.Out, m); err != nil {
 		return nil, nil, "", err
 	}
+	// The commands after the interruption all failed, so a verdict would rest
+	// on almost nothing. The manifest above keeps what was collected.
+	if ctx.Err() != nil {
+		return nil, nil, "", fmt.Errorf("collection was interrupted; the bundle in %s is incomplete", opts.Out)
+	}
 
 	res, _, err := Analyze(opts.Out)
 	if err != nil {

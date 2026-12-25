@@ -110,9 +110,26 @@ func TestFilesThatCannotBeReadAreErrors(t *testing.T) {
 	if got, want := artifactError(c, "keys"), "/home/alice/.ssh: permission denied"; got != want {
 		t.Errorf("directory: got %q, want %q", got, want)
 	}
-	c.walk(2, "suid", []string{"/home"}, func(fileStat, fs.FileMode) bool { return true })
+	c.walk(context.Background(), 2, "suid", []string{"/home"}, func(fileStat, fs.FileMode) bool { return true })
 	if got, want := artifactError(c, "suid"), "/home/alice/.ssh: permission denied"; got != want {
 		t.Errorf("walk: got %q, want %q", got, want)
+	}
+	c.homeLinks(2)
+	if got := artifactError(c, "history-links"); got != "" {
+		t.Errorf("absent histories: %q", got)
+	}
+	if err := os.Chmod(ssh, 0o700); err != nil {
+		t.Fatal(err)
+	}
+	home := filepath.Join(h.root, "home/alice")
+	if err := os.Chmod(home, 0); err != nil {
+		t.Fatal(err)
+	}
+	t.Cleanup(func() { _ = os.Chmod(home, 0o700) })
+	c.artifacts = nil
+	c.homeLinks(2)
+	if got := artifactError(c, "history-links"); !strings.Contains(got, ".bash_history: permission denied") {
+		t.Errorf("unreadable home: %q", got)
 	}
 }
 
@@ -148,5 +165,19 @@ func TestProcessesThatCannotBeReadAreErrors(t *testing.T) {
 	c.procLDPreload(1)
 	if got, want := artifactError(c, "proc-ld-preload"), "permission denied for 1 processes"; got != want {
 		t.Errorf("got %q, want %q", got, want)
+	}
+}
+
+func TestAnInterruptedCollectionGivesNoVerdict(t *testing.T) {
+	h := newFakeHost(t)
+	ctx, cancel := context.WithCancel(context.Background())
+	cancel()
+	out := filepath.Join(t.TempDir(), "bundle")
+	res, _, _, err := Run(ctx, Options{Out: out, Root: h.root, Runner: h.r, Now: func() time.Time { return testNow }})
+	if err == nil || !strings.Contains(err.Error(), "interrupted") || res != nil {
+		t.Fatalf("got result %v, error %v", res, err)
+	}
+	if v, err := Verify(out); err != nil || !v.OK() {
+		t.Errorf("what was collected does not verify: %+v, %v", v, err)
 	}
 }
