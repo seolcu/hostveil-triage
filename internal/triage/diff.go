@@ -441,8 +441,7 @@ func parseModifiedBinaries(b *bundle) map[string]string {
 			continue
 		}
 		p := m[3]
-		if strings.HasPrefix(p, "/usr/bin/") || strings.HasPrefix(p, "/usr/sbin/") || strings.HasPrefix(p, "/bin/") ||
-			strings.HasPrefix(p, "/sbin/") || strings.HasPrefix(p, "/usr/lib/") || strings.HasPrefix(p, "/lib/") {
+		if programDir(p) {
 			out[p] = l
 		}
 	}

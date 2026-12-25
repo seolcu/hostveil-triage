@@ -167,3 +167,11 @@ func TestAnUpgradedServiceIsNotACompromise(t *testing.T) {
 		t.Errorf("deleted tools outside package directories: %+v", res.Indicators)
 	}
 }
+
+func TestFedoraLibraryDirectoriesAreCheckedForChanges(t *testing.T) {
+	res := analyzeFiles(t, []Artifact{{Name: "pkg-verify", Path: "a/v", Kind: "command", Size: 1, Error: "exit status 1"}},
+		map[string]string{"a/v": "S.5....T.    /usr/lib64/libc.so.6\nS.5....T.    /usr/libexec/openssh/sshd-session\nS.5....T.  c /etc/ssh/sshd_config\n"})
+	if in := findIndicator(res, "integrity.package-file-modified"); in == nil || in.Count != 2 {
+		t.Errorf("want both replaced files, got %+v", in)
+	}
+}
