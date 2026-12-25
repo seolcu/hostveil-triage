@@ -97,3 +97,22 @@ func TestSameFilesystemUsesTheNearestExistingParent(t *testing.T) {
 		t.Error("a missing path directly under / shares its filesystem")
 	}
 }
+
+func TestAnalyzeExitsWith3OnACompromise(t *testing.T) {
+	for passwd, want := range map[string]int{
+		"root:x:0:0::/root:/bin/sh\n":                               0,
+		"root:x:0:0::/root:/bin/sh\ntoor:x:0:0::/root:/bin/false\n": 3,
+	} {
+		dir := t.TempDir()
+		for name, text := range map[string]string{"manifest.json": `{"artifacts":[{"name":"passwd","path":"passwd"}]}`, "passwd": passwd} {
+			if err := os.WriteFile(filepath.Join(dir, name), []byte(text), 0o600); err != nil {
+				t.Fatal(err)
+			}
+		}
+		for _, args := range [][]string{{"analyze", dir}, {"analyze", "--json", dir}} {
+			if code, _ := capture(t, args...); code != want {
+				t.Errorf("%v: exit %d, want %d", args, code, want)
+			}
+		}
+	}
+}

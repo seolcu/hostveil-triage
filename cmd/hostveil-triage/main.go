@@ -146,10 +146,10 @@ func cmdAnalyze(args []string) int {
 			Manifest *triage.Manifest `json:"manifest"`
 			Result   *triage.Result   `json:"result"`
 		}{Manifest: m, Result: res})
-		return 0
+		return compromiseCode(res)
 	}
 	fmt.Print(triage.Report(res, m))
-	return 0
+	return compromiseCode(res)
 }
 
 // hostveilPath finds the hostveil binary. Hostveil sets HOSTVEIL_BIN when it
