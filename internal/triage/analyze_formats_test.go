@@ -154,3 +154,16 @@ func TestEvidenceThatCouldNotBeReadIsAGap(t *testing.T) {
 		t.Error("the journal was not read when the auth log had no entries")
 	}
 }
+
+func TestAnUpgradedServiceIsNotACompromise(t *testing.T) {
+	res := analyzeFiles(t, []Artifact{{Name: "proc-exe", Path: "a/exe"}},
+		map[string]string{"a/exe": "10\t/usr/sbin/sshd (deleted)\n11\t/usr/lib/systemd/systemd-logind (deleted)\n"})
+	if v := verdicts(res); v["process.exe-replaced"] != Suspicious || len(v) != 1 {
+		t.Errorf("services running from upgraded files: %v", v)
+	}
+	res = analyzeFiles(t, []Artifact{{Name: "proc-exe", Path: "a/exe"}},
+		map[string]string{"a/exe": "10\t/opt/x (deleted)\n11\t/usr/local/bin/y (deleted)\n12\t/dev/shm/z\n"})
+	if v := verdicts(res); v["process.exe-unusual"] != Compromise || len(res.Indicators) != 3 {
+		t.Errorf("deleted tools outside package directories: %+v", res.Indicators)
+	}
+}

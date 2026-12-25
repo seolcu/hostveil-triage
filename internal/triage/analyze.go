@@ -885,8 +885,21 @@ func scratchPath(p string) bool {
 	return false
 }
 
+// programDir reports whether p is in a directory packages install programs and
+// libraries into. /usr/local is not one of them.
+func programDir(p string) bool {
+	for _, d := range []string{"/usr/bin/", "/usr/sbin/", "/usr/lib/", "/usr/lib64/", "/usr/libexec/",
+		"/bin/", "/sbin/", "/lib/", "/lib64/"} {
+		if strings.HasPrefix(p, d) {
+			return true
+		}
+	}
+	return false
+}
+
 func (an *analysis) processes() {
 	if a, text, ok := an.b.one("proc-exe"); ok {
+		var replaced []Evidence
 		for i, l := range lines(text) {
 			pid, exe, ok := strings.Cut(l, "\t")
 			if !ok {
@@ -899,12 +912,23 @@ func (an *analysis) processes() {
 					Evidence: []Evidence{{Artifact: a.Path, Line: i + 1, Text: l}}})
 				continue
 			}
+			if old, gone := strings.CutSuffix(exe, " (deleted)"); gone && programDir(old) {
+				replaced = append(replaced, Evidence{Artifact: a.Path, Line: i + 1, Text: l})
+				continue
+			}
 			if scratchPath(exe) || strings.HasSuffix(exe, " (deleted)") {
 				an.add(Indicator{ID: "process.exe-unusual", Verdict: Compromise,
 					Title:    "A program is running from a temporary directory or was deleted after it started",
 					Detail:   "Process " + pid + " runs " + exe + ". Installed software runs from where its package put it. Intruders run tools from /tmp or /dev/shm, or delete them once started, to hide them.",
 					Evidence: []Evidence{{Artifact: a.Path, Line: i + 1, Text: l}}})
 			}
+		}
+		if len(replaced) > 0 {
+			an.add(Indicator{ID: "process.exe-replaced", Verdict: Suspicious,
+				Title:    "Programs are running from system files that were replaced or deleted",
+				Detail:   fmt.Sprintf("%d process(es) run a program whose file under a system directory is gone. A package upgrade does this to every service it does not restart. An intruder who deletes a tool after starting it leaves the same trace. Check that each program was upgraded, then restart it.", len(replaced)),
+				Count:    len(replaced),
+				Evidence: replaced})
 		}
 	}
 	if a, text, ok := an.b.one("ps"); ok {
