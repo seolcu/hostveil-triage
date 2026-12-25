@@ -20,6 +20,7 @@ import (
 	"strconv"
 	"strings"
 	"time"
+	_ "time/tzdata" // the machine analysing a bundle may have no zone files
 
 	"github.com/seolcu/hostveil-triage/internal/platform"
 )
@@ -175,12 +176,27 @@ func (b *bundle) text(a Artifact) string {
 	return string(data)
 }
 
+// location is the time zone of the collected host, which classic syslog,
+// fail2ban and journalctl times are written in. A bundle that does not name one
+// is read in the zone of the machine analysing it.
+func (b *bundle) location() *time.Location {
+	if _, text, ok := b.one("timedatectl"); ok {
+		if name := platform.ShowProperty(text, "Timezone"); name != "" {
+			if loc, err := time.LoadLocation(name); err == nil {
+				return loc
+			}
+		}
+	}
+	return time.Local
+}
+
 type analysis struct {
 	owners   map[string]string // path -> package, "-" for none, from pkg-owner
 	modified map[string]bool   // paths the package manager says changed
 	b        *bundle
 	now      time.Time
 	since    time.Time
+	loc      *time.Location // the collected host's time zone
 	res      Result
 	svcUID   map[string]string // uid -> name of the web-server accounts
 }
@@ -191,7 +207,7 @@ func Analyze(dir string) (*Result, *Manifest, error) {
 	if err != nil {
 		return nil, nil, err
 	}
-	an := &analysis{b: b, now: b.m.StartedUTC, since: b.m.Since, svcUID: map[string]string{}}
+	an := &analysis{b: b, now: b.m.StartedUTC, since: b.m.Since, svcUID: map[string]string{}, loc: b.location()}
 	an.loadPackages()
 	an.accounts()
 	an.ssh()
@@ -325,8 +341,9 @@ var (
 // logTime reads the timestamp at the start of a syslog or journal line:
 // RFC 3339 (rsyslog's default on current Debian and Ubuntu, and
 // journalctl -o short-iso) or the classic "Oct  5 13:01:02", whose year is
-// taken as the one that puts it closest before now.
-func logTime(line string, now time.Time) time.Time {
+// taken as the one that puts it closest before now. loc is the zone of the host
+// that wrote the line.
+func logTime(line string, now time.Time, loc *time.Location) time.Time {
 	if sp := strings.IndexByte(line, ' '); sp > 0 {
 		if t, err := time.Parse(time.RFC3339Nano, line[:sp]); err == nil {
 			return t.UTC()
@@ -336,7 +353,7 @@ func logTime(line string, now time.Time) time.Time {
 		}
 	}
 	if len(line) >= 15 {
-		if t, err := time.ParseInLocation("Jan _2 15:04:05", line[:15], time.Local); err == nil {
+		if t, err := time.ParseInLocation("Jan _2 15:04:05", line[:15], loc); err == nil {
 			t = t.AddDate(now.Year(), 0, 0)
 			if t.After(now.Add(24 * time.Hour)) {
 				t = t.AddDate(-1, 0, 0)
@@ -368,7 +385,7 @@ func (an *analysis) sshLines() []located {
 			if !strings.Contains(l, "sshd") {
 				continue
 			}
-			t := logTime(l, an.now)
+			t := logTime(l, an.now, an.loc)
 			if !t.IsZero() && t.Before(an.since) {
 				continue
 			}
@@ -515,11 +532,11 @@ func internalAddr(addr string) bool {
 
 // fail2banTime reads fail2ban's own "2006-01-02 15:04:05,000" prefix, which
 // it writes in the host's local time.
-func fail2banTime(line string) time.Time {
+func fail2banTime(line string, loc *time.Location) time.Time {
 	if len(line) < 19 {
 		return time.Time{}
 	}
-	t, err := time.ParseInLocation("2006-01-02 15:04:05", line[:19], time.Local)
+	t, err := time.ParseInLocation("2006-01-02 15:04:05", line[:19], loc)
 	if err != nil {
 		return time.Time{}
 	}
@@ -544,7 +561,7 @@ func (an *analysis) fail2ban() {
 			if m == nil {
 				continue
 			}
-			t := fail2banTime(line)
+			t := fail2banTime(line, an.loc)
 			if !t.IsZero() && t.Before(an.since) {
 				continue
 			}

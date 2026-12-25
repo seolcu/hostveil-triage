@@ -702,7 +702,7 @@ func (an *analysis) timelineBoots() {
 		if m == nil {
 			continue
 		}
-		t, err := time.ParseInLocation("2006-01-02 15:04:05", m[3], time.Local)
+		t, err := time.ParseInLocation("2006-01-02 15:04:05", m[3], an.loc)
 		if err != nil {
 			continue
 		}
