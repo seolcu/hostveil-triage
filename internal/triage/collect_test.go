@@ -86,6 +86,7 @@ func TestFilesThatCannotBeReadAreErrors(t *testing.T) {
 	link("/usr/lib/systemd/system/ssh.service", "/etc/systemd/system/sshd.service")
 	link("/dev/null", "/etc/systemd/system/masked.service")
 	link("/tmp/x.service", "/etc/systemd/system/linked.service")
+	link(".", "/etc/systemd/system/directory.service")
 	c := containerCollector(t, h.r)
 	c.opts.Root = h.root
 	c.files(2, "unit", "/etc/systemd/system/*.service", "/etc/absent/*")
@@ -114,6 +115,8 @@ func TestFilesThatCannotBeReadAreErrors(t *testing.T) {
 	if got, want := artifactError(c, "suid"), "/home/alice/.ssh: permission denied"; got != want {
 		t.Errorf("walk: got %q, want %q", got, want)
 	}
+	h.write("/etc/passwd", "guest:x:405:100::/dev/null:/sbin/nologin\nalice:x:1000:1000::/home/alice:/bin/bash\n")
+	h.write("/dev/null", "")
 	c.homeLinks(2)
 	if got := artifactError(c, "history-links"); got != "" {
 		t.Errorf("absent histories: %q", got)

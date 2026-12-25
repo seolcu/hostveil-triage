@@ -14,6 +14,7 @@ import (
 	"sort"
 	"strconv"
 	"strings"
+	"syscall"
 	"time"
 
 	"github.com/seolcu/hostveil-triage/internal/platform"
@@ -512,6 +513,10 @@ func (c *collector) missed(patterns ...string) []string {
 				if err != nil || st.Mode()&fs.ModeSymlink == 0 {
 					continue
 				}
+				// The patterns reach a linked directory's files by name.
+				if to, err := os.Stat(m); err == nil && to.IsDir() {
+					continue
+				}
 				if target, err := os.Readlink(m); err == nil && !ordinaryLink(target) {
 					add(c.rel(m), "a symlink to "+target+", not followed")
 				}
@@ -587,7 +592,7 @@ func (c *collector) homeLinks(phase int) {
 			p := filepath.Join(h, f)
 			st, err := os.Lstat(c.host(p))
 			if err != nil {
-				if !errors.Is(err, fs.ErrNotExist) {
+				if !absent(err) {
 					missed = append(missed, p+": "+reason(err))
 				}
 				continue
@@ -667,7 +672,7 @@ func (c *collector) walk(ctx context.Context, phase int, name string, roots []st
 	errTrunc := errors.New("truncated")
 	for _, root := range roots {
 		rst, err := os.Lstat(c.host(root))
-		if err != nil && !errors.Is(err, fs.ErrNotExist) {
+		if err != nil && !absent(err) {
 			missed = append(missed, root+": "+reason(err))
 		}
 		if err != nil || !rst.IsDir() {
@@ -681,7 +686,7 @@ func (c *collector) walk(ctx context.Context, phase int, name string, roots []st
 		err = filepath.WalkDir(c.host(root), func(full string, d fs.DirEntry, err error) error {
 			p := c.rel(full)
 			if err != nil {
-				if !errors.Is(err, fs.ErrNotExist) {
+				if !absent(err) {
 					missed = append(missed, p+": "+reason(err))
 				}
 				return nil
@@ -734,6 +739,12 @@ func (c *collector) walk(ctx context.Context, phase int, name string, roots []st
 	return matched
 }
 
+// absent reports whether a path does not exist, also because a parent, such as
+// a home of /dev/null, is not a directory.
+func absent(err error) bool {
+	return errors.Is(err, fs.ErrNotExist) || errors.Is(err, syscall.ENOTDIR)
+}
+
 // reason is an error without the path, which holds the collection root.
 func reason(err error) string {
 	var pe *fs.PathError
@@ -751,7 +762,7 @@ func (c *collector) stat(phase int, name string, paths ...string) {
 	for _, p := range paths {
 		info, err := os.Lstat(c.host(p))
 		if err != nil {
-			if !errors.Is(err, fs.ErrNotExist) {
+			if !absent(err) {
 				missed = append(missed, p+": "+reason(err))
 			}
 			continue
