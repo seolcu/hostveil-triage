@@ -63,16 +63,21 @@ func Run(ctx context.Context, opts Options) (*Result, *Manifest, string, error) 
 	}
 	if opts.SignKey != "" {
 		if _, err := SignBundle(opts.Out, opts.SignKey); err != nil {
-			return nil, nil, "", err
+			return nil, nil, "", notSealed(opts.Out, err)
 		}
 	}
 	if opts.TSAURL != "" {
 		if _, err := TimestampBundle(ctx, opts.Out, opts.TSAURL); err != nil {
-			return nil, nil, "", err
+			return nil, nil, "", notSealed(opts.Out, err)
 		}
 	}
 	seal, err := hashFile(filepath.Join(opts.Out, "manifest.json"))
 	return res, m, seal, err
+}
+
+// notSealed says that the evidence is safe when only the sealing failed.
+func notSealed(dir string, err error) error {
+	return fmt.Errorf("the bundle in %s is complete, but sealing it failed; read its report.md and try again with `hostveil triage seal`: %w", dir, err)
 }
 
 // readinessArgv is the scan readiness records. A scan limited with --only

@@ -181,3 +181,41 @@ func TestAnInterruptedCollectionGivesNoVerdict(t *testing.T) {
 		t.Errorf("what was collected does not verify: %+v, %v", v, err)
 	}
 }
+
+func TestAFileNameCannotHideItsRowOrBorrowAnOwner(t *testing.T) {
+	h := newFakeHost(t)
+	const evil = "/tmp/a\nb\tc"
+	h.write(evil, "")
+	c := containerCollector(t, h.r)
+	c.opts.Root = h.root
+	c.walk(context.Background(), 2, "suid", []string{"/tmp"}, func(fileStat, fs.FileMode) bool { return true })
+	data, err := os.ReadFile(filepath.Join(c.out, c.pathOf("suid")))
+	if err != nil {
+		t.Fatal(err)
+	}
+	rows := lines(string(data))
+	if len(rows) != 2 || !strings.HasPrefix(rows[1], `/tmp/a\nb\tc`+"\t") || strings.Count(rows[1], "\t") != 5 {
+		t.Errorf("got rows %q", rows)
+	}
+
+	h.r.Script("passwd: /usr/local/pass?d\n", "dpkg", "-S", "/usr/local/pass?d")
+	h.r.Fail(fmt.Errorf("%w: no path found matching pattern", platformtest.ExitStatus(1)), "dpkg", "-S", `/usr/local/pass\?d`)
+	c.packageOwners(context.Background(), 2, []string{"/usr/local/pass?d"})
+	data, err = os.ReadFile(filepath.Join(c.out, c.pathOf("pkg-owner")))
+	if err != nil {
+		t.Fatal(err)
+	}
+	if got, want := string(data), "/usr/local/pass?d\t-\n"; got != want {
+		t.Errorf("got %q, want %q", got, want)
+	}
+}
+
+func TestAFailedSealSaysTheBundleIsComplete(t *testing.T) {
+	h := newFakeHost(t)
+	out := filepath.Join(t.TempDir(), "bundle")
+	_, _, _, err := Run(context.Background(), Options{Out: out, Root: h.root, Runner: h.r,
+		SignKey: filepath.Join(h.root, "absent.key"), Now: func() time.Time { return testNow }})
+	if err == nil || !strings.Contains(err.Error(), "is complete, but sealing it failed") || !errors.Is(err, fs.ErrNotExist) {
+		t.Errorf("got %v", err)
+	}
+}

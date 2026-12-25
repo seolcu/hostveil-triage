@@ -270,15 +270,15 @@ func (c *collector) procExe(phase int) {
 			}
 			continue
 		}
-		fmt.Fprintf(&b, "%s\t%s\n", e.Name(), target)
+		fmt.Fprintf(&b, "%s\t%s\n", e.Name(), field(target))
 		if e.Name() != selfPID {
 			if age, ok := c.processAge(e.Name(), uptime); ok && age >= minAge {
-				fmt.Fprintf(&pidAges, "%s\t%d\t%s\n", e.Name(), int64(age.Seconds()), target)
+				fmt.Fprintf(&pidAges, "%s\t%d\t%s\n", e.Name(), int64(age.Seconds()), field(target))
 			}
 		}
 		if strings.HasSuffix(target, " (deleted)") || strings.HasPrefix(target, "memfd:") || strings.HasPrefix(target, "/memfd:") {
 			if sum, sz, err := hashFileLimited(exePath, maxFileCopy); err == nil {
-				fmt.Fprintf(&deleted, "%s\t%s\t%d\t%s\n", e.Name(), target, sz, sum)
+				fmt.Fprintf(&deleted, "%s\t%s\t%d\t%s\n", e.Name(), field(target), sz, sum)
 			} else {
 				unhashed = append(unhashed, "process "+e.Name()+": "+reason(err))
 			}
@@ -364,7 +364,7 @@ func (c *collector) procLDPreload(phase int) {
 		}
 		for _, kv := range strings.Split(string(data), "\x00") {
 			if val, ok := strings.CutPrefix(kv, "LD_PRELOAD="); ok && strings.TrimSpace(val) != "" {
-				fmt.Fprintf(&b, "%s\t%s\n", e.Name(), strings.TrimSpace(val))
+				fmt.Fprintf(&b, "%s\t%s\n", e.Name(), field(strings.TrimSpace(val)))
 			}
 		}
 	}
@@ -596,7 +596,7 @@ func (c *collector) homeLinks(phase int) {
 			if st.Mode()&fs.ModeSymlink != 0 {
 				target, _ = os.Readlink(c.host(p))
 			}
-			fmt.Fprintf(&b, "%s\t%d\t%s\n", p, st.Size(), target)
+			fmt.Fprintf(&b, "%s\t%d\t%s\n", field(p), st.Size(), field(target))
 		}
 	}
 	a.Error = summarize(missed)
@@ -642,8 +642,14 @@ type fileStat struct {
 
 const walkHeader = "path\tmode\tuid\tsize\tmtime\tctime\n"
 
+// field keeps a name chosen by another account from ending its row early, which
+// would hide the file or forge a second row.
+func field(s string) string { return fieldEscaper.Replace(s) }
+
+var fieldEscaper = strings.NewReplacer("\t", `\t`, "\n", `\n`, "\r", `\r`)
+
 func walkRow(p string, st fileStat, m fs.FileMode) string {
-	return fmt.Sprintf("%s\t%s\t%d\t%d\t%s\t%s\n", p, m, st.uid, st.size,
+	return fmt.Sprintf("%s\t%s\t%d\t%d\t%s\t%s\n", field(p), m, st.uid, st.size,
 		st.mtime.Format(time.RFC3339), st.ctime.Format(time.RFC3339))
 }
 
@@ -771,6 +777,9 @@ func (c *collector) packageOwners(ctx context.Context, phase int, paths []string
 		return
 	}
 	ask := func(p string) (string, error) {
+		if tool[0] == "dpkg" {
+			p = dpkgLiteral.Replace(p)
+		}
 		cctx, cancel := context.WithTimeout(ctx, time.Minute)
 		defer cancel()
 		out, err := c.opts.Runner.Run(cctx, tool[0], append(tool[1:], p)...)
@@ -810,10 +819,14 @@ func (c *collector) packageOwners(ctx context.Context, phase int, paths []string
 				break
 			}
 		}
-		fmt.Fprintf(&b, "%s\t%s\n", p, owner)
+		fmt.Fprintf(&b, "%s\t%s\n", field(p), owner)
 	}
 	c.record(a, []byte(b.String()))
 }
+
+// dpkgLiteral escapes the wildcards of dpkg -S. Without it a file named
+// /usr/bin/pass?d would be answered with the owner of passwd.
+var dpkgLiteral = strings.NewReplacer(`\`, `\\`, "*", `\*`, "?", `\?`, "[", `\[`)
 
 func isNotOwned(tool string, out []byte, err error) bool {
 	if err == nil {
