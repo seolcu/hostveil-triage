@@ -289,7 +289,13 @@ func (c *collector) procExe(phase int) {
 		a.Error = fmt.Sprintf("permission denied for %d processes", denied)
 	}
 	c.record(a, []byte(b.String()))
-	if pidAges.Len() > 0 {
+	// Against a listing that ps did not finish, every missing process would
+	// look hidden.
+	psFailed := false
+	for _, done := range c.artifacts {
+		psFailed = psFailed || done.Name == "ps" && done.Error != ""
+	}
+	if pidAges.Len() > 0 && !psFailed {
 		pa := Artifact{Name: "proc-pids", Path: c.next("proc-pids", "tsv"), Phase: phase, Kind: "procfs", Source: "/proc/* (running before ps)"}
 		c.record(pa, []byte(pidAges.String()))
 	}

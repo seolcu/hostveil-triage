@@ -222,3 +222,23 @@ func TestAFailedSealSaysTheBundleIsComplete(t *testing.T) {
 		t.Errorf("got %v", err)
 	}
 }
+
+func TestAPartialProcessListHidesNothing(t *testing.T) {
+	const argv = "ps -eo pid=,ppid=,user:32=,etimes=,args="
+	for _, failed := range []bool{false, true} {
+		h := newFakeHost(t)
+		h.write("/proc/uptime", "1000.00 1000.00\n")
+		h.write("/proc/99999999/stat", "99999999 (x) S"+strings.Repeat(" 1", 30)+"\n")
+		if err := os.Symlink("/usr/bin/x", filepath.Join(h.root, "proc/99999999/exe")); err != nil {
+			t.Fatal(err)
+		}
+		h.r.Script("1 0 root 1000 init\n", argv)
+		if failed {
+			h.r.Fail(errors.New("ps did not respond within 10m0s"), argv)
+		}
+		res, _, _ := h.run()
+		if _, hidden := verdicts(res)["process.hidden-pid"]; hidden == failed {
+			t.Errorf("ps failed %v: hidden process reported %v", failed, hidden)
+		}
+	}
+}
