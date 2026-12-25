@@ -278,6 +278,7 @@ func (an *analysis) kernelEBPF() {
 		UID  int    `json:"uid"`
 	}
 	if err := json.Unmarshal([]byte(text), &progs); err != nil {
+		an.b.unread[a.Path] = err.Error()
 		return
 	}
 	var ev []Evidence
@@ -509,7 +510,9 @@ func (an *analysis) containers() {
 	// 3. Check container runtime inspect for host-root/docker.sock mounts combined with privileged/host-pid.
 	if a, text, ok := an.b.one("container-inspect"); ok {
 		var infos []containerInfo
-		if err := json.Unmarshal([]byte(text), &infos); err == nil {
+		if err := json.Unmarshal([]byte(text), &infos); err != nil {
+			an.b.unread[a.Path] = err.Error()
+		} else {
 			for _, ci := range infos {
 				var risky []string
 				if ci.Privileged {
@@ -575,6 +578,10 @@ func parseJSONWebHit(line string, a Artifact, lineNo int, since time.Time) (hit,
 	// Caddy JSON access log
 	var cl caddyLogLine
 	if err := json.Unmarshal([]byte(tLine), &cl); err == nil && cl.Request.Method != "" && cl.Request.URI != "" && cl.Status > 0 {
+		// Caddy can also write milliseconds or nanoseconds (time_format).
+		for cl.TS >= 1e11 {
+			cl.TS /= 1000
+		}
 		ts := time.Unix(int64(cl.TS), int64((cl.TS-float64(int64(cl.TS)))*1e9)).UTC()
 		if cl.TS == 0 || ts.Before(since) {
 			return hit{}, false

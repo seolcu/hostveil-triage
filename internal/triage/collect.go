@@ -886,12 +886,19 @@ func (c *collector) packageVerify(ctx context.Context, phase int) {
 	}
 }
 
+// hashFile opens without blocking and refuses anything but a regular file, so
+// a pipe put into a bundle cannot hang its verification.
 func hashFile(p string) (string, error) {
-	f, err := os.Open(p) //nolint:gosec // this binary, or an artifact of the bundle being sealed
+	f, err := os.OpenFile(p, os.O_RDONLY|syscall.O_NONBLOCK, 0) //nolint:gosec // this binary, or an artifact of the bundle being sealed
 	if err != nil {
 		return "", err
 	}
 	defer f.Close()
+	if fi, err := f.Stat(); err != nil {
+		return "", err
+	} else if !fi.Mode().IsRegular() {
+		return "", fmt.Errorf("%s: not a regular file", p)
+	}
 	h := sha256.New()
 	if _, err := io.Copy(h, bufio.NewReader(f)); err != nil {
 		return "", err

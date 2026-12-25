@@ -349,9 +349,9 @@ func Verify(dir string) (VerifyResult, error) {
 			v.Mismatch = append(v.Mismatch, a.Path)
 		}
 	}
-	_ = filepath.WalkDir(b.dir, func(p string, d os.DirEntry, err error) error {
+	err = filepath.WalkDir(b.dir, func(p string, d os.DirEntry, err error) error {
 		if err != nil || d.IsDir() {
-			return nil
+			return err
 		}
 		rel, _ := filepath.Rel(b.dir, p)
 		if !listed[filepath.ToSlash(rel)] {
@@ -359,5 +359,5 @@ func Verify(dir string) (VerifyResult, error) {
 		}
 		return nil
 	})
-	return v, nil
+	return v, err
 }

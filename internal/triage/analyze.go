@@ -281,6 +281,7 @@ func (an *analysis) add(in Indicator) {
 		in.MITRE = LookupMITRE(in.ID)
 	}
 	in.ID = IDPrefix + in.ID
+	in.First, in.Last = writableTime(in.First), writableTime(in.Last)
 	if n := maxEvidence(in.ID); len(in.Evidence) > n {
 		in.Evidence = in.Evidence[:n]
 	}
@@ -298,10 +299,23 @@ func maxEvidence(id string) int {
 }
 
 func (an *analysis) event(t time.Time, source, what, artifact string) {
+	t = writableTime(t)
 	if t.IsZero() || t.Before(an.since) {
 		return
 	}
 	an.res.Timeline = append(an.res.Timeline, Event{Time: t, Source: source, What: what, Artifact: artifact})
+}
+
+// writableTime bounds a time read from a log to the years JSON can hold. One
+// crafted log line would otherwise make the whole analysis impossible to write.
+func writableTime(t time.Time) time.Time {
+	switch y := t.Year(); {
+	case y > 9999:
+		return time.Date(9999, 12, 31, 23, 59, 59, 0, time.UTC)
+	case y < 1:
+		return time.Time{}
+	}
+	return t
 }
 
 func lines(s string) []string { return strings.Split(strings.TrimRight(s, "\n"), "\n") }
@@ -1293,7 +1307,10 @@ func (an *analysis) collection() {
 		if reason == "" {
 			continue
 		}
-		if a.Kind == "file" || strings.HasSuffix(a.Name, "-log") {
+		q, ok := collectionGaps[a.Name]
+		// Damage in evidence with no question of its own is listed by file.
+		damaged := !ok && a.Error == ""
+		if a.Kind == "file" || strings.HasSuffix(a.Name, "-log") || damaged {
 			src := a.Source
 			if src == "" {
 				src = a.Path
@@ -1301,7 +1318,6 @@ func (an *analysis) collection() {
 			logs = append(logs, src+" ("+reason+")")
 			continue
 		}
-		q, ok := collectionGaps[a.Name]
 		// dpkg --verify exits non-zero when it lists a changed file, so there
 		// output means it gave its answer.
 		if !ok || seen[q] || (a.Size > 0 && a.Name == "pkg-verify" && an.b.unread[a.Path] == "") {
@@ -1328,9 +1344,11 @@ func (an *analysis) gaps() {
 				Reason: "The forensic-readiness check did not finish: " + a.Error + "."})
 		}
 	}
-	if _, text, ok := an.b.one("readiness"); ok {
+	if a, text, ok := an.b.one("readiness"); ok {
 		var fs []struct{ ID, Title, Description string }
-		_ = json.Unmarshal([]byte(text), &fs)
+		if err := json.Unmarshal([]byte(text), &fs); err != nil {
+			an.b.unread[a.Path] = err.Error()
+		}
 		seen := map[string]bool{}
 		for _, f := range fs {
 			q, ok := readinessGaps[f.ID]
