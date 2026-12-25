@@ -136,14 +136,21 @@ func (b *bundle) all(name string) []Artifact {
 	return out
 }
 
-var rotationSuffix = regexp.MustCompile(`\.(\d+)(?:\.gz)?$`)
+var rotationSuffix = regexp.MustCompile(`(?:\.(\d{1,5})|[-.](\d{8})(?:-?\d+)?)(?:\.(?:gz|xz|bz2|zst))?$`)
 
+// rotation ranks a log among its rotations, higher for older. Debian numbers
+// them (auth.log.2.gz); Fedora, RHEL and SUSE date them (secure-20261220).
 func rotation(p string) int {
-	if m := rotationSuffix.FindStringSubmatch(p); m != nil {
+	m := rotationSuffix.FindStringSubmatch(p)
+	switch {
+	case m == nil:
+		return 0
+	case m[1] != "":
 		n, _ := strconv.Atoi(m[1])
 		return n
 	}
-	return 0
+	n, _ := strconv.Atoi(m[2])
+	return 100000000 - n
 }
 
 func (b *bundle) one(name string) (Artifact, string, bool) {

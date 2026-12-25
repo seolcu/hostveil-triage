@@ -4,6 +4,7 @@ import (
 	"encoding/json"
 	"os"
 	"path/filepath"
+	"strings"
 	"testing"
 	"time"
 )
@@ -59,6 +60,26 @@ func TestLocalTimesAreReadInTheCollectedHostsZone(t *testing.T) {
 		in := findIndicator(res, id)
 		if in == nil || !in.First.Equal(want) {
 			t.Errorf("%s = %+v, want it first seen at %s", id, in, want)
+		}
+	}
+}
+
+func TestDatedRotationsAreReadOldestFirst(t *testing.T) {
+	guess := "Oct 17 10:00:00 host sshd[9]: Failed password for root from 203.0.113.9 port 4000 ssh2\n"
+	res := analyzeFiles(t, []Artifact{
+		{Name: "auth-log", Path: "a/secure", Source: "/var/log/secure"},
+		{Name: "auth-log", Path: "a/secure-20261018", Source: "/var/log/secure-20261018"},
+	}, map[string]string{
+		"a/secure":          "Oct 20 10:00:00 host sshd[9]: Accepted password for root from 203.0.113.9 port 4000 ssh2\n",
+		"a/secure-20261018": strings.Repeat(guess, 6),
+	})
+	if findIndicator(res, "login.after-guessing") == nil {
+		t.Errorf("a login after guesses in a dated rotation was missed: %+v", res.Indicators)
+	}
+	order := []string{"secure-20261011.gz", "secure-20261018", "secure"}
+	for i := 1; i < len(order); i++ {
+		if rotation(order[i-1]) <= rotation(order[i]) {
+			t.Errorf("%s does not rank older than %s", order[i-1], order[i])
 		}
 	}
 }
