@@ -289,7 +289,9 @@ func (c *collector) collectContainerLogs(ctx context.Context, runtime string, co
 			Source: "container:" + ci.Name,
 		}
 		cctx, cancel := context.WithTimeout(ctx, 20*time.Second)
-		out, err := c.opts.Runner.Run(cctx, runtime, "logs", "--since", sinceArg, ci.ID)
+		// A container's stderr arrives on stderr, and servers such as Caddy
+		// log there.
+		out, err := c.opts.Runner.RunCombined(cctx, runtime, "logs", "--since", sinceArg, ci.ID)
 		cancel()
 		if err != nil {
 			a.Error = err.Error()
