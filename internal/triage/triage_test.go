@@ -265,10 +265,10 @@ func TestRefusesToWriteOverABundle(t *testing.T) {
 
 func TestLogTime(t *testing.T) {
 	now := time.Date(2026, 1, 3, 0, 0, 0, 0, time.UTC)
-	if got := logTime("Dec 30 10:00:00 host sshd[1]: x", now); got.Year() != 2025 {
+	if got := logTime("Dec 30 10:00:00 host sshd[1]: x", now, time.UTC); got.Year() != 2025 {
 		t.Errorf("year rollover: %v", got)
 	}
-	if got := logTime("2026-01-02T10:00:00.123456+09:00 host sshd[1]: x", now); !got.Equal(time.Date(2026, 1, 2, 1, 0, 0, 123456000, time.UTC)) {
+	if got := logTime("2026-01-02T10:00:00.123456+09:00 host sshd[1]: x", now, time.UTC); !got.Equal(time.Date(2026, 1, 2, 1, 0, 0, 123456000, time.UTC)) {
 		t.Errorf("rfc3339: %v", got)
 	}
 }

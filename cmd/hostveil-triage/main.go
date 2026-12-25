@@ -146,10 +146,10 @@ func cmdAnalyze(args []string) int {
 			Manifest *triage.Manifest `json:"manifest"`
 			Result   *triage.Result   `json:"result"`
 		}{Manifest: m, Result: res})
-		return 0
+		return compromiseCode(res)
 	}
 	fmt.Print(triage.Report(res, m))
-	return 0
+	return compromiseCode(res)
 }
 
 // hostveilPath finds the hostveil binary. Hostveil sets HOSTVEIL_BIN when it
@@ -433,13 +433,13 @@ func cmdVerify(args []string) int {
 	}
 	fmt.Printf("Checked %d files. Manifest SHA-256: %s\n", v.Checked, v.Seal)
 	for _, p := range v.Mismatch {
-		fmt.Println("  CHANGED  " + p)
+		fmt.Println("  CHANGED  " + triage.Printable(p))
 	}
 	for _, p := range v.Missing {
-		fmt.Println("  MISSING  " + p)
+		fmt.Println("  MISSING  " + triage.Printable(p))
 	}
 	for _, p := range v.Extra {
-		fmt.Println("  EXTRA    " + p)
+		fmt.Println("  EXTRA    " + triage.Printable(p))
 	}
 	if sigOK != nil {
 		if *sigOK {

@@ -19,6 +19,7 @@ var mitreTechniques = map[string][]string{
 	"web.bulk-export":                 {"T1530", "T1048"},
 	"process.memfd-exec":              {"T1620"},
 	"process.exe-unusual":             {"T1059.004", "T1070.004"},
+	"process.exe-replaced":            {"T1070.004"},
 	"process.webuser-shell":           {"T1505.003", "T1059.004"},
 	"process.hidden-pid":              {"T1014"},
 	"process.ld-preload-env":          {"T1574.006"},

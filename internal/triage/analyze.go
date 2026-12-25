@@ -20,6 +20,7 @@ import (
 	"strconv"
 	"strings"
 	"time"
+	_ "time/tzdata" // the machine analysing a bundle may have no zone files
 
 	"github.com/seolcu/hostveil-triage/internal/platform"
 )
@@ -33,6 +34,7 @@ type bundle struct {
 	dir     string
 	realDir string
 	m       Manifest
+	unread  map[string]string // artifact path -> why its text is missing or cut
 }
 
 func openBundle(dir string) (*bundle, error) {
@@ -52,7 +54,7 @@ func openBundle(dir string) (*bundle, error) {
 	if err := json.Unmarshal(b, &m); err != nil {
 		return nil, fmt.Errorf("manifest.json: %w", err)
 	}
-	bun := &bundle{dir: absDir, realDir: realDir, m: m}
+	bun := &bundle{dir: absDir, realDir: realDir, m: m, unread: map[string]string{}}
 	for _, a := range m.Artifacts {
 		if _, err := bun.artifactPath(a.Path); err != nil {
 			return nil, fmt.Errorf("manifest.json: %w", err)
@@ -135,14 +137,21 @@ func (b *bundle) all(name string) []Artifact {
 	return out
 }
 
-var rotationSuffix = regexp.MustCompile(`\.(\d+)(?:\.gz)?$`)
+var rotationSuffix = regexp.MustCompile(`(?:\.(\d{1,5})|[-.](\d{8})(?:-?\d+)?)(?:\.(?:gz|xz|bz2|zst))?$`)
 
+// rotation ranks a log among its rotations, higher for older. Debian numbers
+// them (auth.log.2.gz); Fedora, RHEL and SUSE date them (secure-20261220).
 func rotation(p string) int {
-	if m := rotationSuffix.FindStringSubmatch(p); m != nil {
+	m := rotationSuffix.FindStringSubmatch(p)
+	switch {
+	case m == nil:
+		return 0
+	case m[1] != "":
 		n, _ := strconv.Atoi(m[1])
 		return n
 	}
-	return 0
+	n, _ := strconv.Atoi(m[2])
+	return 100000000 - n
 }
 
 func (b *bundle) one(name string) (Artifact, string, bool) {
@@ -153,26 +162,55 @@ func (b *bundle) one(name string) (Artifact, string, bool) {
 	return as[0], b.text(as[0]), true
 }
 
-// text reads an artifact, decompressing a rotated .gz log.
+// text reads an artifact, decompressing a rotated .gz log. What it cannot read
+// in full goes into unread, which gaps reports.
 func (b *bundle) text(a Artifact) string {
 	full, err := b.artifactPath(a.Path)
 	if err != nil {
+		b.unread[a.Path] = err.Error()
 		return ""
 	}
 	data, err := platform.ReadFileNoFollow(full, maxFileCopy)
 	if err != nil {
+		b.unread[a.Path] = err.Error()
 		return ""
 	}
-	if strings.HasSuffix(a.Path, ".gz") {
+	switch ext := path.Ext(a.Path); ext {
+	case ".xz", ".bz2", ".zst":
+		b.unread[a.Path] = ext + " files are not decompressed"
+		return ""
+	case ".gz":
 		zr, err := gzip.NewReader(bytes.NewReader(data))
 		if err != nil {
+			b.unread[a.Path] = err.Error()
 			return ""
 		}
 		defer func() { _ = zr.Close() }()
-		out, _ := io.ReadAll(io.LimitReader(zr, maxGzipDecompress))
+		out, err := io.ReadAll(io.LimitReader(zr, maxGzipDecompress+1))
+		if err != nil {
+			b.unread[a.Path] = "read only in part: " + err.Error()
+		}
+		if len(out) > maxGzipDecompress {
+			out = out[:maxGzipDecompress]
+			b.unread[a.Path] = fmt.Sprintf("only the first %d MiB were read", maxGzipDecompress>>20)
+		}
 		return string(out)
 	}
 	return string(data)
+}
+
+// location is the time zone of the collected host, which classic syslog,
+// fail2ban and journalctl times are written in. A bundle that does not name one
+// is read in the zone of the machine analysing it.
+func (b *bundle) location() *time.Location {
+	if _, text, ok := b.one("timedatectl"); ok {
+		if name := platform.ShowProperty(text, "Timezone"); name != "" {
+			if loc, err := time.LoadLocation(name); err == nil {
+				return loc
+			}
+		}
+	}
+	return time.Local
 }
 
 type analysis struct {
@@ -181,7 +219,9 @@ type analysis struct {
 	b        *bundle
 	now      time.Time
 	since    time.Time
+	loc      *time.Location // the collected host's time zone
 	res      Result
+	sshRead  []located         // what sshLines returned, kept because two rules read it
 	svcUID   map[string]string // uid -> name of the web-server accounts
 }
 
@@ -191,7 +231,7 @@ func Analyze(dir string) (*Result, *Manifest, error) {
 	if err != nil {
 		return nil, nil, err
 	}
-	an := &analysis{b: b, now: b.m.StartedUTC, since: b.m.Since, svcUID: map[string]string{}}
+	an := &analysis{b: b, now: b.m.StartedUTC, since: b.m.Since, svcUID: map[string]string{}, loc: b.location()}
 	an.loadPackages()
 	an.accounts()
 	an.ssh()
@@ -318,15 +358,57 @@ func loginShells(passwd string) map[string]bool {
 // --- ssh -----------------------------------------------------------------
 
 var (
-	sshFailed   = regexp.MustCompile(`(?:Failed (?:password|publickey) for (?:invalid user )?(\S+)|Invalid user (\S*)) from (\S+)`)
-	sshAccepted = regexp.MustCompile(`Accepted (\S+) for (\S+) from (\S+) port \d+(?: ssh2)?(?:: \S+ (SHA256:\S+))?`)
+	sshRepeat   = regexp.MustCompile(`^message repeated (\d+) times: \[ ?(.*?) ?\]\s*$`)
+	sshAccepted = regexp.MustCompile(`^Accepted (\S+) for (\S+) from (\S+) port \d+(?: ssh2)?(?:: \S+ (SHA256:\S+))?`)
 )
+
+// failedFrom returns the address a failed attempt came from. Whoever connects
+// chooses the user name, spaces included, so the address is the one after the
+// last "from", which sshd writes.
+func failedFrom(msg string) (string, bool) {
+	kind, _, _ := strings.Cut(msg, " for ")
+	if kind != "Failed password" && kind != "Failed publickey" &&
+		!strings.HasPrefix(kind, "Failed keyboard-interactive") && !strings.HasPrefix(msg, "Invalid user ") {
+		return "", false
+	}
+	i := strings.LastIndex(msg, " from ")
+	if i < 0 {
+		return "", false
+	}
+	ip, _, _ := strings.Cut(msg[i+len(" from "):], " ")
+	return ip, ip != ""
+}
+
+// sshMessage returns what sshd logged on a line and how many times. rsyslog
+// folds identical messages into "message repeated 2 times: [ ... ]".
+func sshMessage(line string) (msg string, n int, ok bool) {
+	// The program name must end the text before the first ": ", so that text
+	// another program logged is not read as sshd's.
+	head, msg, ok := strings.Cut(line, ": ")
+	if !ok {
+		return "", 0, false
+	}
+	tag := head[strings.LastIndexByte(head, ' ')+1:]
+	tag, _, _ = strings.Cut(tag, "[")
+	if tag != "sshd" && !strings.HasPrefix(tag, "sshd-") {
+		return "", 0, false
+	}
+	if strings.HasPrefix(msg, "message repeated ") {
+		if r := sshRepeat.FindStringSubmatch(msg); r != nil {
+			if n, err := strconv.Atoi(r[1]); err == nil && n > 0 && n < 1<<20 {
+				return r[2], n, true
+			}
+		}
+	}
+	return msg, 1, true
+}
 
 // logTime reads the timestamp at the start of a syslog or journal line:
 // RFC 3339 (rsyslog's default on current Debian and Ubuntu, and
 // journalctl -o short-iso) or the classic "Oct  5 13:01:02", whose year is
-// taken as the one that puts it closest before now.
-func logTime(line string, now time.Time) time.Time {
+// taken as the one that puts it closest before now. loc is the zone of the host
+// that wrote the line.
+func logTime(line string, now time.Time, loc *time.Location) time.Time {
 	if sp := strings.IndexByte(line, ' '); sp > 0 {
 		if t, err := time.Parse(time.RFC3339Nano, line[:sp]); err == nil {
 			return t.UTC()
@@ -336,7 +418,7 @@ func logTime(line string, now time.Time) time.Time {
 		}
 	}
 	if len(line) >= 15 {
-		if t, err := time.ParseInLocation("Jan _2 15:04:05", line[:15], time.Local); err == nil {
+		if t, err := time.ParseInLocation("Jan _2 15:04:05", line[:15], loc); err == nil {
 			t = t.AddDate(now.Year(), 0, 0)
 			if t.After(now.Add(24 * time.Hour)) {
 				t = t.AddDate(-1, 0, 0)
@@ -356,19 +438,27 @@ type located struct {
 
 // sshLines prefers the auth log files and falls back to the journal, which
 // on most hosts carries the same events; reading both would count every
-// attempt twice.
+// attempt twice. An auth log left over from before a move to the journal has
+// no entries in the window.
 func (an *analysis) sshLines() []located {
-	src := an.b.all("auth-log")
-	if len(src) == 0 {
-		src = an.b.all("journal-sshd")
+	if an.sshRead == nil {
+		an.sshRead = an.sshLinesIn("auth-log")
+		if len(an.sshRead) == 0 {
+			an.sshRead = an.sshLinesIn("journal-sshd")
+		}
 	}
+	return an.sshRead
+}
+
+func (an *analysis) sshLinesIn(name string) []located {
+	src := an.b.all(name)
 	var out []located
 	for _, a := range src {
 		for i, l := range lines(an.b.text(a)) {
-			if !strings.Contains(l, "sshd") {
+			if _, _, ok := sshMessage(l); !ok {
 				continue
 			}
-			t := logTime(l, an.now)
+			t := logTime(l, an.now, an.loc)
 			if !t.IsZero() && t.Before(an.since) {
 				continue
 			}
@@ -408,17 +498,17 @@ func (an *analysis) ssh() {
 	keys := an.authorizedFingerprints()
 
 	for _, l := range an.sshLines() {
-		if m := sshFailed.FindStringSubmatch(l.text); m != nil {
-			ip := m[3]
+		msg, times, _ := sshMessage(l.text)
+		if ip, ok := failedFrom(msg); ok {
 			s := failed[ip]
 			if s == nil {
 				s = &source{first: l.t}
 				failed[ip] = s
 				an.event(l.t, "ssh", "first failed login from "+ip, l.art.Path)
 			}
-			s.fails++
+			s.fails += times
 			s.last = l.t
-			total++
+			total += times
 			if firstFail.IsZero() {
 				firstFail = l.t
 			}
@@ -428,7 +518,7 @@ func (an *analysis) ssh() {
 			}
 			continue
 		}
-		m := sshAccepted.FindStringSubmatch(l.text)
+		m := sshAccepted.FindStringSubmatch(msg)
 		if m == nil {
 			continue
 		}
@@ -515,11 +605,11 @@ func internalAddr(addr string) bool {
 
 // fail2banTime reads fail2ban's own "2006-01-02 15:04:05,000" prefix, which
 // it writes in the host's local time.
-func fail2banTime(line string) time.Time {
+func fail2banTime(line string, loc *time.Location) time.Time {
 	if len(line) < 19 {
 		return time.Time{}
 	}
-	t, err := time.ParseInLocation("2006-01-02 15:04:05", line[:19], time.Local)
+	t, err := time.ParseInLocation("2006-01-02 15:04:05", line[:19], loc)
 	if err != nil {
 		return time.Time{}
 	}
@@ -544,7 +634,7 @@ func (an *analysis) fail2ban() {
 			if m == nil {
 				continue
 			}
-			t := fail2banTime(line)
+			t := fail2banTime(line, an.loc)
 			if !t.IsZero() && t.Before(an.since) {
 				continue
 			}
@@ -818,8 +908,21 @@ func scratchPath(p string) bool {
 	return false
 }
 
+// programDir reports whether p is in a directory packages install programs and
+// libraries into. /usr/local is not one of them.
+func programDir(p string) bool {
+	for _, d := range []string{"/usr/bin/", "/usr/sbin/", "/usr/lib/", "/usr/lib64/", "/usr/libexec/",
+		"/bin/", "/sbin/", "/lib/", "/lib64/"} {
+		if strings.HasPrefix(p, d) {
+			return true
+		}
+	}
+	return false
+}
+
 func (an *analysis) processes() {
 	if a, text, ok := an.b.one("proc-exe"); ok {
+		var replaced []Evidence
 		for i, l := range lines(text) {
 			pid, exe, ok := strings.Cut(l, "\t")
 			if !ok {
@@ -832,12 +935,23 @@ func (an *analysis) processes() {
 					Evidence: []Evidence{{Artifact: a.Path, Line: i + 1, Text: l}}})
 				continue
 			}
+			if old, gone := strings.CutSuffix(exe, " (deleted)"); gone && programDir(old) {
+				replaced = append(replaced, Evidence{Artifact: a.Path, Line: i + 1, Text: l})
+				continue
+			}
 			if scratchPath(exe) || strings.HasSuffix(exe, " (deleted)") {
 				an.add(Indicator{ID: "process.exe-unusual", Verdict: Compromise,
 					Title:    "A program is running from a temporary directory or was deleted after it started",
 					Detail:   "Process " + pid + " runs " + exe + ". Installed software runs from where its package put it. Intruders run tools from /tmp or /dev/shm, or delete them once started, to hide them.",
 					Evidence: []Evidence{{Artifact: a.Path, Line: i + 1, Text: l}}})
 			}
+		}
+		if len(replaced) > 0 {
+			an.add(Indicator{ID: "process.exe-replaced", Verdict: Suspicious,
+				Title:    "Programs are running from system files that were replaced or deleted",
+				Detail:   fmt.Sprintf("%d process(es) run a program whose file under a system directory is gone. A package upgrade does this to every service it does not restart. An intruder who deletes a tool after starting it leaves the same trace. Check that each program was upgraded, then restart it.", len(replaced)),
+				Count:    len(replaced),
+				Evidence: replaced})
 		}
 	}
 	if a, text, ok := an.b.one("ps"); ok {
@@ -860,7 +974,7 @@ func (an *analysis) processes() {
 // --- audit ---------------------------------------------------------------
 
 var (
-	auditSyscall = regexp.MustCompile(`type=SYSCALL msg=audit\((\d+)\.\d+:\d+\).* syscall=(?:59|221|execve|11) .*?\bsuccess=(\S+).*?\beuid=(\d+).*?\bcomm="([^"]*)" exe="([^"]*)".*?\bkey=(\S+)`)
+	auditSyscall = regexp.MustCompile(`type=SYSCALL msg=audit\((\d+)\.\d+:\d+\).* syscall=(?:59|221|execve|11) .*?\bsuccess=(\S+).*?\beuid=(\d+).*?\bcomm=(?:"([^"]*)"|[0-9A-F]+) exe="([^"]*)".*?\bkey=(\S+)`)
 )
 
 func (an *analysis) audit() {
@@ -926,7 +1040,17 @@ func (an *analysis) audit() {
 
 // --- persistence -----------------------------------------------------------
 
-var dangerousCommand = regexp.MustCompile(`(?i)((?:curl|wget)\b[^|;#]*\|\s*(?:ba|da|z)?sh\b|base64\s+(?:-d|--decode)|/dev/(?:tcp|udp)/|\bnc(?:at)?\b[^|;#]*\s-e\s|(?:^|[\s=;"'])(?:/tmp|/var/tmp|/dev/shm)/\S+)`)
+var dangerousCommand = regexp.MustCompile(`(?i)((?:curl|wget)\b[^|;#]*\|\s*(?:ba|da|z)?sh\b|base64\s+(?:-d|--decode)|/dev/(?:tcp|udp)/|\bnc(?:at)?\b[^|;#]*\s-e\s|(?:^|[\s=;&|("'])(?:/tmp|/var/tmp|/dev/shm)/\S+)`)
+
+// scratchOutput is output sent to a file in a temporary directory, as in
+// "backup.sh > /tmp/backup.log 2>&1". Writing there runs nothing.
+var scratchOutput = regexp.MustCompile(`(?:\d|&)?>[>|&]?\s*["']?(?:/tmp|/var/tmp|/dev/shm)/[^\s;&|)"']+["']?`)
+
+// dangerousPart returns the part of a command that downloads and runs
+// something or runs it from a temporary directory, or "".
+func dangerousPart(cmd string) string {
+	return strings.TrimSpace(dangerousCommand.FindString(scratchOutput.ReplaceAllString(cmd, " ")))
+}
 
 func (an *analysis) persistence() {
 	for _, name := range []string{"cron", "unit"} {
@@ -939,7 +1063,7 @@ func (an *analysis) persistence() {
 				if name == "unit" && !strings.HasPrefix(t, "Exec") {
 					continue
 				}
-				if m := dangerousCommand.FindString(t); m != "" {
+				if m := dangerousPart(t); m != "" {
 					an.add(Indicator{ID: "persistence.download-and-run", Verdict: Compromise,
 						Title:    "A scheduled job or service runs a downloaded or hidden program",
 						Detail:   a.Source + " runs `" + strings.TrimSpace(m) + "`. Malware starts itself this way: it pipes a download into a shell, decodes base64, opens /dev/tcp or runs from /tmp. Packages do not.",
@@ -1076,8 +1200,7 @@ func (an *analysis) integrity() {
 			continue
 		}
 		p := m[3]
-		if strings.HasPrefix(p, "/usr/bin/") || strings.HasPrefix(p, "/usr/sbin/") || strings.HasPrefix(p, "/bin/") ||
-			strings.HasPrefix(p, "/sbin/") || strings.HasPrefix(p, "/usr/lib/") || strings.HasPrefix(p, "/lib/") {
+		if programDir(p) {
 			ev = append(ev, Evidence{Artifact: a.Path, Line: i + 1, Text: l})
 		}
 	}
@@ -1137,6 +1260,67 @@ var readinessGaps = map[string]string{
 // or finish.
 const readinessQuestion = "Which logs does this host not keep?"
 
+// collectionGaps maps each artifact the rules read to the question that stays
+// open when its collection failed.
+var collectionGaps = map[string]string{
+	"ps":           "Is a process hidden, or is the web server's account running a shell?",
+	"proc-exe":     "Is a program running from a temporary directory or from memory?",
+	"ss":           "Does a shell hold a connection to another host?",
+	"lsmod":        "Is a kernel module hidden?",
+	"sys-modules":  "Is a kernel module hidden?",
+	"bpftool-prog": "Do eBPF programs hook the kernel?",
+	"pkg-owner":    "Which setuid and start-up files came from no package?",
+	"pkg-verify":   "Were installed programs replaced?",
+	"suid":         "Which setuid programs are on this host?",
+	"recent-files": "Which files changed recently?",
+
+	"container-ps":      "What is running in containers?",
+	"container-inspect": "Which containers can change the host?",
+	"container-diff":    "Which files were written inside containers?",
+	"container-top":     "Which programs run inside containers?",
+}
+
+// collection reports what the bundle lacks or the analysis could not read, so
+// that a rule without its input does not look like one that found nothing.
+func (an *analysis) collection() {
+	seen := map[string]bool{}
+	var logs []string
+	for _, a := range an.b.m.Artifacts {
+		reason := a.Error
+		if reason == "" {
+			reason = an.b.unread[a.Path]
+		}
+		if reason == "" {
+			continue
+		}
+		if a.Kind == "file" || strings.HasSuffix(a.Name, "-log") {
+			src := a.Source
+			if src == "" {
+				src = a.Path
+			}
+			logs = append(logs, src+" ("+reason+")")
+			continue
+		}
+		q, ok := collectionGaps[a.Name]
+		// dpkg --verify exits non-zero when it lists a changed file, so there
+		// output means it gave its answer.
+		if !ok || seen[q] || (a.Size > 0 && a.Name == "pkg-verify" && an.b.unread[a.Path] == "") {
+			continue
+		}
+		seen[q] = true
+		an.res.Gaps = append(an.res.Gaps, Gap{Question: q, Reason: "The " + a.Name + " evidence is missing or incomplete: " + reason + "."})
+	}
+	if len(logs) == 0 {
+		return
+	}
+	more := ""
+	if n := len(logs) - 10; n > 0 {
+		logs, more = logs[:10], fmt.Sprintf("; and %d more", n)
+	}
+	an.res.Gaps = append(an.res.Gaps, Gap{Question: "What do the files that could not be read contain?",
+		Reason: strings.Join(logs, "; ") + more + "."})
+}
+
 func (an *analysis) gaps() {
 	for _, a := range an.b.m.Artifacts {
 		if a.Name == "readiness" && a.Error != "" {
@@ -1157,6 +1341,7 @@ func (an *analysis) gaps() {
 			an.res.Gaps = append(an.res.Gaps, Gap{Question: q, Reason: f.Title, Finding: f.ID})
 		}
 	}
+	an.collection()
 	// What the logs cover in fact, whatever the configuration says.
 	if l := an.sshLines(); len(l) == 0 {
 		an.res.Gaps = append(an.res.Gaps, Gap{Question: "Who logged in over SSH, and from where?",

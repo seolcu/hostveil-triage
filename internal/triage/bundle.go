@@ -11,8 +11,10 @@ import (
 	"os"
 	"path/filepath"
 	"sort"
+	"strconv"
 	"strings"
 	"time"
+	"unicode"
 )
 
 // Run collects a bundle, analyses it, writes the analysis beside it, and
@@ -179,9 +181,9 @@ func writeAnalysis(dir string, res *Result, m *Manifest) ([]string, error) {
 func Report(res *Result, m *Manifest) string {
 	var b strings.Builder
 	c := res.Counts()
-	fmt.Fprintf(&b, "# Triage of %s\n\n", m.Host)
+	fmt.Fprintf(&b, "# Triage of %s\n\n", Printable(m.Host))
 	fmt.Fprintf(&b, "Collected %s to %s (UTC) by %s, looking back to %s.\n\n",
-		m.StartedUTC.Format(time.RFC3339), m.FinishedUTC.Format(time.RFC3339), m.Operator, m.Since.Format("2006-01-02"))
+		m.StartedUTC.Format(time.RFC3339), m.FinishedUTC.Format(time.RFC3339), Printable(m.Operator), m.Since.Format("2006-01-02"))
 	switch {
 	case c[Compromise] > 0:
 		fmt.Fprintf(&b, "**%d sign(s) of compromise.** Treat this host as compromised until each one below is explained. Copy this bundle off the host before you reboot it or clean anything up.\n\n", c[Compromise])
@@ -195,7 +197,7 @@ func Report(res *Result, m *Manifest) string {
 	if len(res.Chains) > 0 {
 		b.WriteString("## Correlated attack chains\n\n")
 		for _, ch := range res.Chains {
-			fmt.Fprintf(&b, "- **%s** (`%s` %s): %s\n", ch.MaxVerdict, ch.EntityType, ch.Entity, ch.Summary)
+			fmt.Fprintf(&b, "- **%s** (`%s` %s): %s\n", ch.MaxVerdict, ch.EntityType, Printable(ch.Entity), Printable(ch.Summary))
 		}
 		b.WriteString("\n")
 	}
@@ -216,14 +218,14 @@ func Report(res *Result, m *Manifest) string {
 			if len(in.MITRE) > 0 {
 				mitreTag = " [" + strings.Join(in.MITRE, ", ") + "]"
 			}
-			fmt.Fprintf(&b, "### %s (`%s`%s)\n\n%s\n\n", in.Title, in.ID, mitreTag, in.Detail)
+			fmt.Fprintf(&b, "### %s (`%s`%s)\n\n%s\n\n", in.Title, in.ID, mitreTag, Printable(in.Detail))
 			for _, e := range in.Evidence {
 				loc := e.Artifact
 				if e.Line > 0 {
 					loc = fmt.Sprintf("%s:%d", e.Artifact, e.Line)
 				}
 				if loc != "" {
-					fmt.Fprintf(&b, "- `%s`: `%s`\n", loc, oneLine(e.Text))
+					fmt.Fprintf(&b, "- `%s`: `%s`\n", oneLine(loc), oneLine(e.Text))
 				} else {
 					fmt.Fprintf(&b, "- %s\n", oneLine(e.Text))
 				}
@@ -234,7 +236,7 @@ func Report(res *Result, m *Manifest) string {
 	if len(res.Gaps) > 0 {
 		b.WriteString("## What this bundle cannot answer\n\n")
 		for _, g := range res.Gaps {
-			fmt.Fprintf(&b, "- **%s** %s", g.Question, g.Reason)
+			fmt.Fprintf(&b, "- **%s** %s", g.Question, Printable(g.Reason))
 			if g.Finding != "" {
 				fmt.Fprintf(&b, " (`hostveil explain %s`)", g.Finding)
 			}
@@ -248,7 +250,7 @@ func Report(res *Result, m *Manifest) string {
 	var failed []string
 	for _, a := range m.Artifacts {
 		if a.Error != "" && a.Kind != "command" {
-			failed = append(failed, a.Path+": "+a.Error)
+			failed = append(failed, Printable(a.Path+": "+a.Error))
 		}
 	}
 	if len(failed) > 0 {
@@ -261,10 +263,26 @@ func Report(res *Result, m *Manifest) string {
 	return b.String()
 }
 
-var oneLineReplacer = strings.NewReplacer("\r\n", " ", "\r", " ", "\n", " ", "`", "'")
+// Printable makes text from the examined host safe to show. Log lines, command
+// lines and file names can hold line breaks that forge report text, and terminal
+// escape or bidirectional codes that hide it, so those are written out as \x1b.
+func Printable(s string) string {
+	var b strings.Builder
+	for _, r := range strings.ReplaceAll(s, "\r\n", " ") {
+		switch {
+		case r == '\n' || r == '\r' || r == '\t' || unicode.Is(unicode.Zs, r):
+			b.WriteByte(' ')
+		case unicode.IsPrint(r):
+			b.WriteRune(r)
+		default:
+			b.WriteString(strings.Trim(strconv.QuoteRuneToASCII(r), "'"))
+		}
+	}
+	return b.String()
+}
 
 func oneLine(s string) string {
-	s = oneLineReplacer.Replace(s)
+	s = strings.ReplaceAll(Printable(s), "`", "'")
 	if r := []rune(s); len(r) > 220 {
 		return string(r[:220]) + "…"
 	}

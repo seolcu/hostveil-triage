@@ -441,8 +441,7 @@ func parseModifiedBinaries(b *bundle) map[string]string {
 			continue
 		}
 		p := m[3]
-		if strings.HasPrefix(p, "/usr/bin/") || strings.HasPrefix(p, "/usr/sbin/") || strings.HasPrefix(p, "/bin/") ||
-			strings.HasPrefix(p, "/sbin/") || strings.HasPrefix(p, "/usr/lib/") || strings.HasPrefix(p, "/lib/") {
+		if programDir(p) {
 			out[p] = l
 		}
 	}
@@ -453,7 +452,7 @@ func parseModifiedBinaries(b *bundle) map[string]string {
 func DiffReport(d *DiffResult) string {
 	var b strings.Builder
 	c := d.Counts()
-	fmt.Fprintf(&b, "# Changes since the baseline: %s to %s\n\n", d.BaselineHost, d.CurrentHost)
+	fmt.Fprintf(&b, "# Changes since the baseline: %s to %s\n\n", Printable(d.BaselineHost), Printable(d.CurrentHost))
 	fmt.Fprintf(&b, "Baseline: %s (UTC)\nCurrent:  %s (UTC)\n\n",
 		d.BaselineUTC.Format(time.RFC3339), d.CurrentUTC.Format(time.RFC3339))
 	if len(d.Changes) == 0 {
@@ -467,7 +466,7 @@ func DiffReport(d *DiffResult) string {
 		if ch.Verdict == Attempt {
 			label = "info"
 		}
-		fmt.Fprintf(&b, "- **%s** [%s/%s] `%s`: %s\n", label, ch.Category, ch.Action, ch.Subject, ch.Detail)
+		fmt.Fprintf(&b, "- **%s** [%s/%s] `%s`: %s\n", label, ch.Category, ch.Action, oneLine(ch.Subject), Printable(ch.Detail))
 	}
 	return b.String()
 }

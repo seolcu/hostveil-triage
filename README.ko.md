@@ -39,14 +39,14 @@ sudo hostveil triage --out /mnt/usb/evidence --since 30d
 | Suspicious | 정상 서버에서도 생기는 일이라 직접 확인해야 합니다. |
 | Compromise | 정상 서버에서는 생기지 않는 일입니다. 업로드 디렉터리에서 실행된 스크립트나 어떤 패키지에도 속하지 않는 setuid 프로그램이 예입니다. |
 
-`report.md`의 항목마다 근거가 된 파일과 줄 번호가 있습니다. 서버에 기록이 남지 않아 답할 수 없는 질문도 함께 적습니다. 이런 질문은 대부분 Hostveil의 포렌식 준비도 점검(`hostveil scan --with forensic`)에서 나오며, Hostveil이 설치되어 있으면 triage가 이 점검을 실행합니다. 침해 흔적이 있으면 종료 코드는 3입니다.
+`report.md`의 항목마다 근거가 된 파일과 줄 번호가 있습니다. 서버에 기록이 남지 않아 답할 수 없는 질문도 함께 적습니다. 이런 질문은 대부분 Hostveil의 포렌식 준비도 점검(`hostveil scan --with forensic`)에서 나오며, Hostveil이 설치되어 있으면 triage가 이 점검을 실행합니다. 서버에 없는 명령과 읽지 못한 로그도 여기에 적습니다. xz, bzip2, zstd로 압축된 지난 로그는 번들에 복사하지만 압축을 풀어 읽지는 않습니다. 침해 흔적이 있으면 종료 코드는 3입니다.
 
 ## 번들 다루기
 
 | 명령 | 하는 일 |
 |---|---|
 | `hostveil triage verify DIR` | 파일을 다시 해시해 바뀌거나, 없어지거나, 추가된 파일을 알려 줍니다. `--pub-key`로 서명을, `--tsa-ca`로 타임스탬프를 확인합니다. |
-| `hostveil triage analyze DIR` | 번들만 읽고 보고서를 다시 만듭니다. |
+| `hostveil triage analyze DIR` | 번들만 읽고 보고서를 다시 만듭니다. 시간대가 없는 로그 시각은 수집한 서버의 시간대로 읽습니다. |
 | `hostveil triage diff BASE CURRENT` | 두 번들을 비교해 새 계정, SSH 키, 자동 실행 파일, setuid 프로그램, 열린 포트, 커널 모듈, 컨테이너, 변경된 패키지를 보여 줍니다. |
 | `hostveil triage keygen` | Ed25519 키 쌍을 만듭니다. |
 | `hostveil triage seal DIR` | 다른 컴퓨터로 복사한 번들에 서명하거나 타임스탬프를 받습니다. 조사 대상 서버에 개인키를 둘 필요가 없습니다. |
