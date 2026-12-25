@@ -575,6 +575,10 @@ func parseJSONWebHit(line string, a Artifact, lineNo int, since time.Time) (hit,
 	// Caddy JSON access log
 	var cl caddyLogLine
 	if err := json.Unmarshal([]byte(tLine), &cl); err == nil && cl.Request.Method != "" && cl.Request.URI != "" && cl.Status > 0 {
+		// Caddy can also write milliseconds or nanoseconds (time_format).
+		for cl.TS >= 1e11 {
+			cl.TS /= 1000
+		}
 		ts := time.Unix(int64(cl.TS), int64((cl.TS-float64(int64(cl.TS)))*1e9)).UTC()
 		if cl.TS == 0 || ts.Before(since) {
 			return hit{}, false
