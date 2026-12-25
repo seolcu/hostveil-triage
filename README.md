@@ -39,14 +39,14 @@ Processes and sockets are read first, then the files that let a program survive 
 | Suspicious | Something a normal host also does, for you to confirm. |
 | Compromise | Something a healthy host does not do, such as a script run from an upload directory or a setuid program that no package installed. |
 
-Each item in `report.md` names the artifact and line it is based on. The report also lists the questions the bundle cannot answer because the host did not keep the evidence. Most of those come from Hostveil's forensic-readiness check (`hostveil scan --with forensic`), which triage runs if Hostveil is installed. The exit code is 3 when there is a sign of compromise.
+Each item in `report.md` names the artifact and line it is based on. The report also lists the questions the bundle cannot answer because the host did not keep the evidence. Most of those come from Hostveil's forensic-readiness check (`hostveil scan --with forensic`), which triage runs if Hostveil is installed. A command that was not available and a log that could not be read are listed there too, including rotated logs compressed with xz, bzip2 or zstd, which triage copies but does not decompress. The exit code is 3 when there is a sign of compromise.
 
 ## Working with a bundle
 
 | Command | What it does |
 |---|---|
 | `hostveil triage verify DIR` | Hashes the files again and names any that changed, are missing or were added. `--pub-key` checks the signature and `--tsa-ca` the timestamp. |
-| `hostveil triage analyze DIR` | Writes the report again from the bundle alone. |
+| `hostveil triage analyze DIR` | Writes the report again from the bundle alone. Log times without a zone are read in the time zone of the collected host. |
 | `hostveil triage diff BASE CURRENT` | Compares two bundles: new accounts, SSH keys, persistence files, setuid programs, listening ports, kernel modules, containers and modified packages. |
 | `hostveil triage keygen` | Creates an Ed25519 key pair. |
 | `hostveil triage seal DIR` | Signs or timestamps a bundle that was copied to another machine, so the private key never has to be on the host under examination. |
