@@ -951,7 +951,7 @@ func (an *analysis) processes() {
 // --- audit ---------------------------------------------------------------
 
 var (
-	auditSyscall = regexp.MustCompile(`type=SYSCALL msg=audit\((\d+)\.\d+:\d+\).* syscall=(?:59|221|execve|11) .*?\bsuccess=(\S+).*?\beuid=(\d+).*?\bcomm="([^"]*)" exe="([^"]*)".*?\bkey=(\S+)`)
+	auditSyscall = regexp.MustCompile(`type=SYSCALL msg=audit\((\d+)\.\d+:\d+\).* syscall=(?:59|221|execve|11) .*?\bsuccess=(\S+).*?\beuid=(\d+).*?\bcomm=(?:"([^"]*)"|[0-9A-F]+) exe="([^"]*)".*?\bkey=(\S+)`)
 )
 
 func (an *analysis) audit() {

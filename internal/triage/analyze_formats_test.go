@@ -175,3 +175,14 @@ func TestFedoraLibraryDirectoriesAreCheckedForChanges(t *testing.T) {
 		t.Errorf("want both replaced files, got %+v", in)
 	}
 }
+
+func TestAnAuditedProgramWithASpaceInItsNameIsReported(t *testing.T) {
+	res := analyzeFiles(t, []Artifact{{Name: "passwd", Path: "a/passwd"}, {Name: "audit-log", Path: "a/audit.log"}},
+		map[string]string{
+			"a/passwd":    "apache:x:48:48::/usr/share/httpd:/sbin/nologin\n",
+			"a/audit.log": "type=SYSCALL msg=audit(1792500000.123:45): arch=c000003e syscall=59 success=yes exit=0 ppid=1 pid=2 auid=4294967295 uid=48 gid=48 euid=48 suid=48 tty=(none) comm=6120622E7368 exe=\"/usr/bin/bash\" subj=system_u key=\"web\"\n",
+		})
+	if findIndicator(res, "audit.webuser-exec") == nil {
+		t.Errorf("not reported: %+v", res.Indicators)
+	}
+}
