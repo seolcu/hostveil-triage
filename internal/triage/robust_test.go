@@ -235,7 +235,7 @@ func TestVerifyDoesNotPassADirectoryItCannotList(t *testing.T) {
 	if err := os.Chmod(closed, 0); err != nil {
 		t.Fatal(err)
 	}
-	t.Cleanup(func() { _ = os.Chmod(closed, 0o700) }) //nolint:gosec // a directory needs its execute bit
+	t.Cleanup(func() { _ = os.Chmod(closed, 0o700) })
 	if v, err := Verify(dir); err == nil && v.OK() {
 		t.Error("a bundle holding a directory that could not be listed was verified")
 	}
