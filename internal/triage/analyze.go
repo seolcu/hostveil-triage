@@ -1017,7 +1017,17 @@ func (an *analysis) audit() {
 
 // --- persistence -----------------------------------------------------------
 
-var dangerousCommand = regexp.MustCompile(`(?i)((?:curl|wget)\b[^|;#]*\|\s*(?:ba|da|z)?sh\b|base64\s+(?:-d|--decode)|/dev/(?:tcp|udp)/|\bnc(?:at)?\b[^|;#]*\s-e\s|(?:^|[\s=;"'])(?:/tmp|/var/tmp|/dev/shm)/\S+)`)
+var dangerousCommand = regexp.MustCompile(`(?i)((?:curl|wget)\b[^|;#]*\|\s*(?:ba|da|z)?sh\b|base64\s+(?:-d|--decode)|/dev/(?:tcp|udp)/|\bnc(?:at)?\b[^|;#]*\s-e\s|(?:^|[\s=;&|("'])(?:/tmp|/var/tmp|/dev/shm)/\S+)`)
+
+// scratchOutput is output sent to a file in a temporary directory, as in
+// "backup.sh > /tmp/backup.log 2>&1". Writing there runs nothing.
+var scratchOutput = regexp.MustCompile(`(?:\d|&)?>[>|&]?\s*["']?(?:/tmp|/var/tmp|/dev/shm)/[^\s;&|)"']+["']?`)
+
+// dangerousPart returns the part of a command that downloads and runs
+// something or runs it from a temporary directory, or "".
+func dangerousPart(cmd string) string {
+	return strings.TrimSpace(dangerousCommand.FindString(scratchOutput.ReplaceAllString(cmd, " ")))
+}
 
 func (an *analysis) persistence() {
 	for _, name := range []string{"cron", "unit"} {
@@ -1030,7 +1040,7 @@ func (an *analysis) persistence() {
 				if name == "unit" && !strings.HasPrefix(t, "Exec") {
 					continue
 				}
-				if m := dangerousCommand.FindString(t); m != "" {
+				if m := dangerousPart(t); m != "" {
 					an.add(Indicator{ID: "persistence.download-and-run", Verdict: Compromise,
 						Title:    "A scheduled job or service runs a downloaded or hidden program",
 						Detail:   a.Source + " runs `" + strings.TrimSpace(m) + "`. Malware starts itself this way: it pipes a download into a shell, decodes base64, opens /dev/tcp or runs from /tmp. Packages do not.",

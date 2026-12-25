@@ -330,7 +330,7 @@ func (an *analysis) persistenceExtended() {
 			if t == "" || strings.HasPrefix(t, "#") || !strings.HasPrefix(t, "Exec") {
 				continue
 			}
-			if m := dangerousCommand.FindString(t); m != "" {
+			if m := dangerousPart(t); m != "" {
 				an.add(Indicator{
 					ID:      "persistence.user-unit",
 					Verdict: Compromise,
@@ -353,7 +353,7 @@ func (an *analysis) persistenceExtended() {
 			if t == "" || strings.HasPrefix(t, "#") {
 				continue
 			}
-			if m := dangerousCommand.FindString(t); m != "" {
+			if m := dangerousPart(t); m != "" {
 				an.add(Indicator{
 					ID:      "persistence.shell-profile",
 					Verdict: Compromise,
@@ -394,7 +394,7 @@ func (an *analysis) persistenceExtended() {
 			if m == nil {
 				continue
 			}
-			if bad := dangerousCommand.FindString(m[1]); bad != "" {
+			if bad := dangerousPart(m[1]); bad != "" {
 				an.add(Indicator{
 					ID:      "persistence.ssh-forced-command",
 					Verdict: Compromise,
@@ -418,7 +418,7 @@ func (an *analysis) persistenceExtended() {
 				continue
 			}
 			cmd := strings.TrimSpace(m[1])
-			if scratchPath(cmd) || dangerousCommand.MatchString(cmd) {
+			if scratchPath(cmd) || dangerousPart(cmd) != "" {
 				an.add(Indicator{
 					ID:      "persistence.sshd-command",
 					Verdict: Compromise,

