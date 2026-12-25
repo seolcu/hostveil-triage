@@ -448,6 +448,9 @@ func cmdVerify(args []string) int {
 			fmt.Println("SIGNATURE FAILED: " + sigErr)
 		}
 	}
+	if _, err := os.Stat(filepath.Join(dir, triage.SignatureFile)); err == nil && sigOK == nil {
+		fmt.Println("The bundle has a signature, which was not checked. Give the signer's public key with --pub-key.")
+	}
 	if tsaOK != nil {
 		if *tsaOK {
 			fmt.Printf("RFC 3161 timestamp verified: %s, signed by %s (host clock skew %.2fs)\n", tsaInfo.GenTimeUTC.Format(time.RFC3339), tsaInfo.Signer, tsaInfo.ClockSkewSec)
@@ -463,6 +466,9 @@ func cmdVerify(args []string) int {
 	return 0
 }
 
+// maxSince keeps --since clear of the 292 years a time.Duration can hold.
+const maxSince = 100 * 365 * 24 * time.Hour
+
 // parseSince reads "30d", "2w" or a Go duration.
 func parseSince(s string) (time.Duration, error) {
 	s = strings.TrimSpace(s)
@@ -471,6 +477,9 @@ func parseSince(s string) (time.Duration, error) {
 			v, err := strconv.Atoi(n)
 			if err != nil || v <= 0 {
 				return 0, fmt.Errorf("--since %q: want a positive number of days or weeks, e.g. 30d", s)
+			}
+			if v > int(maxSince/unit) {
+				return 0, fmt.Errorf("--since %q: want at most 100 years", s)
 			}
 			return time.Duration(v) * unit, nil
 		}
