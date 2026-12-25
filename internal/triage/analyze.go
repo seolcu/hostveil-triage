@@ -221,6 +221,7 @@ type analysis struct {
 	since    time.Time
 	loc      *time.Location // the collected host's time zone
 	res      Result
+	sshRead  []located         // what sshLines returned, kept because two rules read it
 	svcUID   map[string]string // uid -> name of the web-server accounts
 }
 
@@ -357,9 +358,6 @@ func loginShells(passwd string) map[string]bool {
 // --- ssh -----------------------------------------------------------------
 
 var (
-	// The program name must come before the first ": ", so that text another
-	// program logged is not read as sshd's.
-	sshTag    = regexp.MustCompile(`^(?:[^:]|:\S)*?\bsshd(?:-\w+)?(?:\[\d+\])?: (.*)$`)
 	sshRepeat = regexp.MustCompile(`^message repeated (\d+) times: \[ ?(.*?) ?\]\s*$`)
 	// Whoever connects chooses the user name, spaces included. Both patterns
 	// are anchored, and the address is the last "from", which sshd writes.
@@ -370,16 +368,25 @@ var (
 // sshMessage returns what sshd logged on a line and how many times. rsyslog
 // folds identical messages into "message repeated 2 times: [ ... ]".
 func sshMessage(line string) (msg string, n int, ok bool) {
-	m := sshTag.FindStringSubmatch(line)
-	if m == nil {
+	// The program name must end the text before the first ": ", so that text
+	// another program logged is not read as sshd's.
+	head, msg, ok := strings.Cut(line, ": ")
+	if !ok {
 		return "", 0, false
 	}
-	if r := sshRepeat.FindStringSubmatch(m[1]); r != nil {
-		if n, err := strconv.Atoi(r[1]); err == nil && n > 0 && n < 1<<20 {
-			return r[2], n, true
+	tag := head[strings.LastIndexByte(head, ' ')+1:]
+	tag, _, _ = strings.Cut(tag, "[")
+	if tag != "sshd" && !strings.HasPrefix(tag, "sshd-") {
+		return "", 0, false
+	}
+	if strings.HasPrefix(msg, "message repeated ") {
+		if r := sshRepeat.FindStringSubmatch(msg); r != nil {
+			if n, err := strconv.Atoi(r[1]); err == nil && n > 0 && n < 1<<20 {
+				return r[2], n, true
+			}
 		}
 	}
-	return m[1], 1, true
+	return msg, 1, true
 }
 
 // logTime reads the timestamp at the start of a syslog or journal line:
@@ -420,10 +427,13 @@ type located struct {
 // attempt twice. An auth log left over from before a move to the journal has
 // no entries in the window.
 func (an *analysis) sshLines() []located {
-	if out := an.sshLinesIn("auth-log"); len(out) > 0 {
-		return out
+	if an.sshRead == nil {
+		an.sshRead = an.sshLinesIn("auth-log")
+		if len(an.sshRead) == 0 {
+			an.sshRead = an.sshLinesIn("journal-sshd")
+		}
 	}
-	return an.sshLinesIn("journal-sshd")
+	return an.sshRead
 }
 
 func (an *analysis) sshLinesIn(name string) []located {
@@ -1250,6 +1260,11 @@ var collectionGaps = map[string]string{
 	"pkg-verify":   "Were installed programs replaced?",
 	"suid":         "Which setuid programs are on this host?",
 	"recent-files": "Which files changed recently?",
+
+	"container-ps":      "What is running in containers?",
+	"container-inspect": "Which containers can change the host?",
+	"container-diff":    "Which files were written inside containers?",
+	"container-top":     "Which programs run inside containers?",
 }
 
 // collection reports what the bundle lacks or the analysis could not read, so
@@ -1274,9 +1289,9 @@ func (an *analysis) collection() {
 			continue
 		}
 		q, ok := collectionGaps[a.Name]
-		// dpkg --verify exits non-zero when it lists a changed file, so a
-		// command that printed something gave its answer.
-		if !ok || seen[q] || (a.Kind == "command" && a.Size > 0 && a.Name != "pkg-owner" && an.b.unread[a.Path] == "") {
+		// dpkg --verify exits non-zero when it lists a changed file, so there
+		// output means it gave its answer.
+		if !ok || seen[q] || (a.Size > 0 && a.Name == "pkg-verify" && an.b.unread[a.Path] == "") {
 			continue
 		}
 		seen[q] = true

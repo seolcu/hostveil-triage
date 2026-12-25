@@ -130,6 +130,7 @@ func TestTheReportShowsControlCharactersInsteadOfSendingThem(t *testing.T) {
 func TestEvidenceThatCouldNotBeReadIsAGap(t *testing.T) {
 	res := analyzeFiles(t, []Artifact{
 		{Name: "ss", Path: "a/ss", Kind: "command", Error: "ss is not installed"},
+		{Name: "container-diff", Path: "a/diff", Kind: "command", Size: 1, Error: "docker diff timed out"},
 		{Name: "pkg-verify", Path: "a/verify", Kind: "command", Size: 9, Error: "exit status 1"},
 		{Name: "auth-log", Path: "a/messages-1.xz", Kind: "file", Source: "/var/log/secure-20261018.xz"},
 		{Name: "web-log", Path: "a/access.log.2.gz", Kind: "file", Source: "/var/log/nginx/access.log.2.gz"},
@@ -142,7 +143,7 @@ func TestEvidenceThatCouldNotBeReadIsAGap(t *testing.T) {
 	for _, g := range res.Gaps {
 		all.WriteString(g.Question + " " + g.Reason + "\n")
 	}
-	for _, want := range []string{"ss is not installed", "secure-20261018.xz", "access.log.2.gz"} {
+	for _, want := range []string{"ss is not installed", "docker diff timed out", "secure-20261018.xz", "access.log.2.gz"} {
 		if !strings.Contains(all.String(), want) {
 			t.Errorf("no gap names %s: %s", want, all.String())
 		}
