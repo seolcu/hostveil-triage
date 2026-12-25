@@ -433,13 +433,13 @@ func cmdVerify(args []string) int {
 	}
 	fmt.Printf("Checked %d files. Manifest SHA-256: %s\n", v.Checked, v.Seal)
 	for _, p := range v.Mismatch {
-		fmt.Println("  CHANGED  " + p)
+		fmt.Println("  CHANGED  " + triage.Printable(p))
 	}
 	for _, p := range v.Missing {
-		fmt.Println("  MISSING  " + p)
+		fmt.Println("  MISSING  " + triage.Printable(p))
 	}
 	for _, p := range v.Extra {
-		fmt.Println("  EXTRA    " + p)
+		fmt.Println("  EXTRA    " + triage.Printable(p))
 	}
 	if sigOK != nil {
 		if *sigOK {

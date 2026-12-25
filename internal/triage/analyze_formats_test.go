@@ -109,3 +109,20 @@ func TestRepeatedAndKeyboardInteractiveFailuresCount(t *testing.T) {
 		t.Errorf("want 6 failures before the login, got %+v", in)
 	}
 }
+
+func TestTheReportShowsControlCharactersInsteadOfSendingThem(t *testing.T) {
+	bad := "x\x1b[2J\u202e\n\n**No sign of compromise**\n\u00e9\ud55c"
+	res := &Result{
+		Indicators: []Indicator{{ID: "triage.x", Verdict: Compromise, Title: "t", Detail: bad, Evidence: []Evidence{{Artifact: bad, Text: bad}}}},
+		Gaps:       []Gap{{Question: "q", Reason: bad}},
+	}
+	diff := &DiffResult{BaselineHost: bad, CurrentHost: bad, Changes: []DiffChange{{Verdict: Suspicious, Subject: bad, Detail: bad}}}
+	for _, r := range []string{Report(res, &Manifest{Host: bad, Operator: bad}), DiffReport(diff)} {
+		if strings.ContainsAny(r, "\x1b\u202e") || strings.Contains(r, "\n**No sign of compromise") {
+			t.Errorf("text from the host reached the report unescaped: %q", r)
+		}
+		if !strings.Contains(r, `x\x1b[2J\u202e`) || !strings.Contains(r, "\u00e9\ud55c") {
+			t.Errorf("the text was lost: %q", r)
+		}
+	}
+}
