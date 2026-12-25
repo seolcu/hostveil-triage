@@ -164,3 +164,13 @@ func TestRunKeepsTheRestOfTheEnvironment(t *testing.T) {
 		t.Errorf("environment = %q, want the caller's variables intact", got)
 	}
 }
+
+func TestRunCombinedKeepsStderrInOrder(t *testing.T) {
+	out, err := DefaultRunner{}.RunCombined(context.Background(), "sh", "-c", "echo a; echo b >&2; echo c; exit 1")
+	if code, ok := ExitCode(err); !ok || code != 1 {
+		t.Errorf("exit status lost: %v", err)
+	}
+	if got, want := string(out), "a\nb\nc\n"; got != want {
+		t.Errorf("got %q, want %q", got, want)
+	}
+}

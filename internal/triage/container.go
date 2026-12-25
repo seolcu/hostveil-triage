@@ -67,6 +67,13 @@ func (c *collector) containerRuntime(ctx context.Context) string {
 // returns the containers, whose logs phase 3 collects.
 func (c *collector) collectContainersVolatile(ctx context.Context, runtime string) []containerInfo {
 	if runtime == "" {
+		for _, tool := range []string{"docker", "podman"} {
+			if platform.Has(c.opts.Runner, tool) {
+				c.record(Artifact{Name: "container-ps", Path: c.next("container-ps", "tsv"), Phase: 1, Kind: "command",
+					Source: tool, Error: tool + " is installed but did not answer, so its containers were not examined"}, nil)
+				break
+			}
+		}
 		return nil
 	}
 	cctx, cancel := context.WithTimeout(ctx, 30*time.Second)
@@ -85,7 +92,6 @@ func (c *collector) collectContainersVolatile(ctx context.Context, runtime strin
 		c.record(a, out)
 		return nil
 	}
-	c.record(a, out)
 
 	var containers []containerInfo
 	for _, line := range lines(string(out)) {
@@ -111,8 +117,10 @@ func (c *collector) collectContainersVolatile(ctx context.Context, runtime strin
 		return containers[i].Name < containers[j].Name
 	})
 	if len(containers) > maxContainers {
+		a.Error = fmt.Sprintf("only the first %d of %d running containers were examined", maxContainers, len(containers))
 		containers = containers[:maxContainers]
 	}
+	c.record(a, out)
 	if len(containers) == 0 {
 		return nil
 	}
@@ -192,6 +200,7 @@ func (c *collector) collectContainerInspect(ctx context.Context, runtime string,
 
 func (c *collector) collectContainerDiffs(ctx context.Context, runtime string, containers []containerInfo) {
 	var b strings.Builder
+	var failed []string
 	a := Artifact{
 		Name:   "container-diff",
 		Path:   c.next("container-diff", "tsv"),
@@ -205,6 +214,7 @@ func (c *collector) collectContainerDiffs(ctx context.Context, runtime string, c
 		out, err := c.opts.Runner.Run(cctx, runtime, "diff", ci.ID)
 		cancel()
 		if err != nil {
+			failed = append(failed, ci.Name+": "+err.Error())
 			continue
 		}
 		for _, line := range lines(string(out)) {
@@ -219,11 +229,13 @@ func (c *collector) collectContainerDiffs(ctx context.Context, runtime string, c
 			fmt.Fprintf(&b, "%s\t%s\t%s\n", ci.Name, strings.TrimSpace(kind), strings.TrimSpace(path))
 		}
 	}
+	a.Error = strings.Join(failed, "; ")
 	c.record(a, []byte(b.String()))
 }
 
 func (c *collector) collectContainerTop(ctx context.Context, runtime string, containers []containerInfo) {
 	var b strings.Builder
+	var failed []string
 	a := Artifact{
 		Name:   "container-top",
 		Path:   c.next("container-top", "tsv"),
@@ -237,6 +249,7 @@ func (c *collector) collectContainerTop(ctx context.Context, runtime string, con
 		out, err := c.opts.Runner.Run(cctx, runtime, "top", ci.ID, "-eo", "pid,user:32,args")
 		cancel()
 		if err != nil {
+			failed = append(failed, ci.Name+": "+err.Error())
 			continue
 		}
 		// docker finds the PID column by its heading, so the headings stay
@@ -249,6 +262,7 @@ func (c *collector) collectContainerTop(ctx context.Context, runtime string, con
 			fmt.Fprintf(&b, "%s\t%s\t%s\t%s\n", ci.Name, f[0], f[1], strings.Join(f[2:], " "))
 		}
 	}
+	a.Error = strings.Join(failed, "; ")
 	c.record(a, []byte(b.String()))
 }
 
@@ -275,10 +289,14 @@ func (c *collector) collectContainerLogs(ctx context.Context, runtime string, co
 			Source: "container:" + ci.Name,
 		}
 		cctx, cancel := context.WithTimeout(ctx, 20*time.Second)
-		out, err := c.opts.Runner.Run(cctx, runtime, "logs", "--since", sinceArg, ci.ID)
+		// A container's stderr arrives on stderr, and servers such as Caddy
+		// log there.
+		out, err := c.opts.Runner.RunCombined(cctx, runtime, "logs", "--since", sinceArg, ci.ID)
 		cancel()
 		if err != nil {
-			a.Error = err.Error()
+			// The output then holds the runtime's own message, so a bare exit
+			// status would pass for an ordinary answer in the report.
+			a.Error = runtime + " logs failed: " + err.Error()
 		}
 		if len(out) > maxContainerLogBytes {
 			// Keep the most recent tail up to the cap, starting at a line boundary.

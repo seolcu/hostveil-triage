@@ -48,6 +48,11 @@ func (r *Runner) Run(_ context.Context, name string, args ...string) ([]byte, er
 	return []byte(out), nil
 }
 
+// RunCombined answers from the same script as Run.
+func (r *Runner) RunCombined(ctx context.Context, name string, args ...string) ([]byte, error) {
+	return r.Run(ctx, name, args...)
+}
+
 // ExitStatus is an error carrying an exit status, as a failed command's does.
 type ExitStatus int
 

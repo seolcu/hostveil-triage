@@ -36,6 +36,11 @@ func Run(ctx context.Context, opts Options) (*Result, *Manifest, string, error) 
 	if err := writeManifest(opts.Out, m); err != nil {
 		return nil, nil, "", err
 	}
+	// The commands after the interruption all failed, so a verdict would rest
+	// on almost nothing. The manifest above keeps what was collected.
+	if ctx.Err() != nil {
+		return nil, nil, "", fmt.Errorf("collection was interrupted; the bundle in %s is incomplete", opts.Out)
+	}
 
 	res, _, err := Analyze(opts.Out)
 	if err != nil {
@@ -60,16 +65,21 @@ func Run(ctx context.Context, opts Options) (*Result, *Manifest, string, error) 
 	}
 	if opts.SignKey != "" {
 		if _, err := SignBundle(opts.Out, opts.SignKey); err != nil {
-			return nil, nil, "", err
+			return nil, nil, "", notSealed(opts.Out, err)
 		}
 	}
 	if opts.TSAURL != "" {
 		if _, err := TimestampBundle(ctx, opts.Out, opts.TSAURL); err != nil {
-			return nil, nil, "", err
+			return nil, nil, "", notSealed(opts.Out, err)
 		}
 	}
 	seal, err := hashFile(filepath.Join(opts.Out, "manifest.json"))
 	return res, m, seal, err
+}
+
+// notSealed says that the evidence is safe when only the sealing failed.
+func notSealed(dir string, err error) error {
+	return fmt.Errorf("the bundle in %s is complete, but sealing it failed; read its report.md and try again with `hostveil triage seal`: %w", dir, err)
 }
 
 // readinessArgv is the scan readiness records. A scan limited with --only
@@ -249,13 +259,13 @@ func Report(res *Result, m *Manifest) string {
 		"Check it again with `hostveil triage verify <this directory>`, and compare the manifest's own SHA-256 with the one recorded when it was collected.\n")
 	var failed []string
 	for _, a := range m.Artifacts {
-		if a.Error != "" && a.Kind != "command" {
-			failed = append(failed, Printable(a.Path+": "+a.Error))
+		if a.Error != "" && !ordinaryExit(a) {
+			failed = append(failed, Printable(a.Path)+": "+oneLine(a.Error))
 		}
 	}
 	if len(failed) > 0 {
 		sort.Strings(failed)
-		b.WriteString("\nCould not collect:\n\n")
+		b.WriteString("\nCould not collect, or collected only in part:\n\n")
 		for _, f := range failed {
 			fmt.Fprintf(&b, "- %s\n", f)
 		}
@@ -279,6 +289,13 @@ func Printable(s string) string {
 		}
 	}
 	return b.String()
+}
+
+// ordinaryExit reports whether a command answered and exited non-zero, as
+// dpkg --verify does when a file differs. Without output, or without an exit
+// status (a timeout, a missing tool), the question was not answered.
+func ordinaryExit(a Artifact) bool {
+	return a.Kind == "command" && a.Size > 0 && strings.HasPrefix(a.Error, "exit status ")
 }
 
 func oneLine(s string) string {

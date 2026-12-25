@@ -20,6 +20,9 @@ type CommandRunner interface {
 	// Run executes name with args and returns its stdout. A non-zero exit is
 	// an error whose message includes stderr; stdout is returned with it.
 	Run(ctx context.Context, name string, args ...string) ([]byte, error)
+	// RunCombined is Run with stderr in the returned output, in the order the
+	// command wrote them.
+	RunCombined(ctx context.Context, name string, args ...string) ([]byte, error)
 	// LookPath returns the path of a binary, or an error if there is none.
 	LookPath(name string) (string, error)
 }
@@ -47,6 +50,15 @@ const (
 // LC_ALL is pinned to C because the analysis matches English words in command
 // output, and sudo keeps the operator's locale.
 func (r DefaultRunner) Run(ctx context.Context, name string, args ...string) ([]byte, error) {
+	return r.run(ctx, false, name, args...)
+}
+
+// RunCombined executes the command as Run does.
+func (r DefaultRunner) RunCombined(ctx context.Context, name string, args ...string) ([]byte, error) {
+	return r.run(ctx, true, name, args...)
+}
+
+func (r DefaultRunner) run(ctx context.Context, combined bool, name string, args ...string) ([]byte, error) {
 	limit := r.Timeout
 	if limit <= 0 {
 		limit = defaultTimeout
@@ -73,6 +85,9 @@ func (r DefaultRunner) Run(ctx context.Context, name string, args ...string) ([]
 	cmd.WaitDelay = waitDelay
 	cmd.Env = append(os.Environ(), "LC_ALL=C")
 	cmd.Stdout, cmd.Stderr = stdout, stderr
+	if combined {
+		cmd.Stderr = stdout // the same writer, so os/exec uses one pipe
+	}
 	err := cmd.Run()
 	// Partial output could parse as a smaller, wrong answer.
 	if stdout.overflow {

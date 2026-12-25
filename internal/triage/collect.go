@@ -14,6 +14,7 @@ import (
 	"sort"
 	"strconv"
 	"strings"
+	"syscall"
 	"time"
 
 	"github.com/seolcu/hostveil-triage/internal/platform"
@@ -123,10 +124,10 @@ func Collect(ctx context.Context, opts Options) (*Manifest, error) {
 	c.files(2, "authorized_keys", c.homeGlobs(".ssh/authorized_keys", ".ssh/authorized_keys2")...)
 	c.homeLinks(2)
 	c.command(ctx, 2, "auditctl", "auditctl", "-l")
-	recent := c.walk(2, "recent-files", recentRoots, func(st fileStat, _ fs.FileMode) bool {
+	recent := c.walk(ctx, 2, "recent-files", recentRoots, func(st fileStat, _ fs.FileMode) bool {
 		return !st.mtime.Before(c.since) || !st.ctime.Before(c.since)
 	})
-	suid := c.walk(2, "suid", suidRoots, func(_ fileStat, m fs.FileMode) bool {
+	suid := c.walk(ctx, 2, "suid", suidRoots, func(_ fileStat, m fs.FileMode) bool {
 		return m&fs.ModeSetuid != 0 && m.IsRegular()
 	})
 	// A package installing a file leaves its archive's old mtime under a new
@@ -248,6 +249,8 @@ func (c *collector) procExe(phase int) {
 	var b strings.Builder
 	var deleted strings.Builder
 	var pidAges strings.Builder
+	var denied int
+	var unhashed []string
 	// ps must have listed any process that was already running when it
 	// started and still is. The extra second covers the rounding of both
 	// clocks. The age comes from the kernel's start time: the mtime of
@@ -262,27 +265,43 @@ func (c *collector) procExe(phase int) {
 		exePath := c.host("/proc/" + e.Name() + "/exe")
 		target, err := os.Readlink(exePath)
 		if err != nil {
-			continue // kernel threads have no exe
+			// Kernel threads have no exe, and a process may have exited.
+			if errors.Is(err, fs.ErrPermission) {
+				denied++
+			}
+			continue
 		}
-		fmt.Fprintf(&b, "%s\t%s\n", e.Name(), target)
+		fmt.Fprintf(&b, "%s\t%s\n", e.Name(), field(target))
 		if e.Name() != selfPID {
 			if age, ok := c.processAge(e.Name(), uptime); ok && age >= minAge {
-				fmt.Fprintf(&pidAges, "%s\t%d\t%s\n", e.Name(), int64(age.Seconds()), target)
+				fmt.Fprintf(&pidAges, "%s\t%d\t%s\n", e.Name(), int64(age.Seconds()), field(target))
 			}
 		}
 		if strings.HasSuffix(target, " (deleted)") || strings.HasPrefix(target, "memfd:") || strings.HasPrefix(target, "/memfd:") {
-			if sum, sz, err := hashFileLimited(exePath, 64<<20); err == nil {
-				fmt.Fprintf(&deleted, "%s\t%s\t%d\t%s\n", e.Name(), target, sz, sum)
+			if sum, sz, err := hashFileLimited(exePath, maxFileCopy); err == nil {
+				fmt.Fprintf(&deleted, "%s\t%s\t%d\t%s\n", e.Name(), field(target), sz, sum)
+			} else {
+				unhashed = append(unhashed, "process "+e.Name()+": "+reason(err))
 			}
 		}
 	}
+	if denied > 0 {
+		a.Error = fmt.Sprintf("permission denied for %d processes", denied)
+	}
 	c.record(a, []byte(b.String()))
-	if pidAges.Len() > 0 {
+	// Against a listing that ps did not finish, every missing process would
+	// look hidden. A ps that answered and then exited non-zero still counts,
+	// or a replaced ps could switch the comparison off.
+	psFailed := false
+	for _, done := range c.artifacts {
+		psFailed = psFailed || done.Name == "ps" && done.Error != "" && !ordinaryExit(done)
+	}
+	if pidAges.Len() > 0 && !psFailed {
 		pa := Artifact{Name: "proc-pids", Path: c.next("proc-pids", "tsv"), Phase: phase, Kind: "procfs", Source: "/proc/* (running before ps)"}
 		c.record(pa, []byte(pidAges.String()))
 	}
-	if deleted.Len() > 0 {
-		da := Artifact{Name: "proc-deleted-exe", Path: c.next("proc-deleted-exe", "tsv"), Phase: phase, Kind: "procfs", Source: "/proc/*/exe (deleted|memfd sha256)"}
+	if deleted.Len() > 0 || len(unhashed) > 0 {
+		da := Artifact{Error: summarize(unhashed), Name: "proc-deleted-exe", Path: c.next("proc-deleted-exe", "tsv"), Phase: phase, Kind: "procfs", Source: "/proc/*/exe (deleted|memfd sha256)"}
 		c.record(da, []byte(deleted.String()))
 	}
 }
@@ -330,39 +349,62 @@ func (c *collector) processAge(pid string, uptime time.Duration) (time.Duration,
 // variables may hold secrets.
 func (c *collector) procLDPreload(phase int) {
 	entries, err := os.ReadDir(c.host("/proc"))
-	if err != nil {
-		return
-	}
 	var b strings.Builder
+	var missed []string
+	if err != nil {
+		missed = append(missed, reason(err))
+	}
+	denied := 0
 	for _, e := range entries {
 		if _, err := strconv.Atoi(e.Name()); err != nil {
 			continue
 		}
-		data, err := readFileLimited(c.host("/proc/"+e.Name()+"/environ"), 64<<10)
-		if err != nil || len(data) == 0 {
+		data, err := readFileLimited(c.host("/proc/"+e.Name()+"/environ"), maxEnviron)
+		switch {
+		case errors.Is(err, fs.ErrPermission):
+			denied++
 			continue
+		case errors.Is(err, errTooLarge):
+			missed = append(missed, "process "+e.Name()+": "+err.Error())
+			continue
+		case err != nil:
+			continue // the process exited
 		}
 		for _, kv := range strings.Split(string(data), "\x00") {
 			if val, ok := strings.CutPrefix(kv, "LD_PRELOAD="); ok && strings.TrimSpace(val) != "" {
-				fmt.Fprintf(&b, "%s\t%s\n", e.Name(), strings.TrimSpace(val))
+				fmt.Fprintf(&b, "%s\t%s\n", e.Name(), field(strings.TrimSpace(val)))
 			}
 		}
 	}
-	if b.Len() > 0 {
-		a := Artifact{Name: "proc-ld-preload", Path: c.next("proc-ld-preload", "tsv"), Phase: phase, Kind: "procfs", Source: "/proc/*/environ (LD_PRELOAD only)"}
+	if denied > 0 {
+		missed = append(missed, fmt.Sprintf("permission denied for %d processes", denied))
+	}
+	if b.Len() > 0 || len(missed) > 0 {
+		a := Artifact{Error: summarize(missed), Name: "proc-ld-preload", Path: c.next("proc-ld-preload", "tsv"), Phase: phase, Kind: "procfs", Source: "/proc/*/environ (LD_PRELOAD only)"}
 		c.record(a, []byte(b.String()))
 	}
 }
 
+// maxEnviron is above the 6 MiB Linux allows for arguments and environment.
+const maxEnviron = 8 << 20
+
+var errTooLarge = errors.New("larger than the collection limit")
+
+// readFileLimited fails on a file over limit, because a cut one looks complete.
 func readFileLimited(path string, limit int64) ([]byte, error) {
 	f, err := os.Open(path) //nolint:gosec // procfs path under configured root
 	if err != nil {
 		return nil, err
 	}
 	defer func() { _ = f.Close() }()
-	return io.ReadAll(io.LimitReader(f, limit))
+	b, err := io.ReadAll(io.LimitReader(f, limit+1))
+	if err == nil && int64(len(b)) > limit {
+		return nil, errTooLarge
+	}
+	return b, err
 }
 
+// hashFileLimited fails on a file over limit: the hash of a part matches nothing.
 func hashFileLimited(path string, limit int64) (string, int64, error) {
 	f, err := os.Open(path) //nolint:gosec // procfs exe path under configured root
 	if err != nil {
@@ -370,9 +412,12 @@ func hashFileLimited(path string, limit int64) (string, int64, error) {
 	}
 	defer func() { _ = f.Close() }()
 	h := sha256.New()
-	n, err := io.Copy(h, io.LimitReader(f, limit))
+	n, err := io.Copy(h, io.LimitReader(f, limit+1))
 	if err != nil {
 		return "", 0, err
+	}
+	if n > limit {
+		return "", 0, errTooLarge
 	}
 	return hex.EncodeToString(h.Sum(nil)), n, nil
 }
@@ -434,6 +479,84 @@ func (c *collector) files(phase int, name string, patterns ...string) {
 		}
 		c.record(a, data)
 	}
+	if missed := c.missed(patterns...); len(missed) > 0 {
+		c.record(Artifact{Name: name, Path: c.next(name+"-missed", "txt"), Phase: phase, Kind: "file",
+			Source: strings.Join(patterns, " "), Error: summarize(missed)}, nil)
+	}
+}
+
+// missed says which places the patterns cover but glob cannot read:
+// directories without permission, and symlinks, which are never followed.
+func (c *collector) missed(patterns ...string) []string {
+	seen := map[string]bool{}
+	var out []string
+	add := func(p, why string) {
+		if !seen[p] {
+			seen[p] = true
+			out = append(out, p+": "+why)
+		}
+	}
+	for _, pattern := range patterns {
+		dirs, _ := filepath.Glob(c.host(filepath.Dir(pattern)))
+		if len(dirs) == 0 {
+			dirs = []string{c.host(filepath.Dir(pattern))}
+		}
+		for _, dir := range dirs {
+			full := filepath.Join(dir, filepath.Base(pattern))
+			if _, err := os.Lstat(dir); errors.Is(err, fs.ErrPermission) {
+				add(c.rel(dir), "permission denied")
+				continue
+			}
+			if !strings.ContainsAny(filepath.Base(pattern), "*?[") {
+				if _, err := os.Lstat(full); errors.Is(err, fs.ErrPermission) {
+					add(c.rel(full), "permission denied")
+				}
+			} else if _, err := os.ReadDir(dir); errors.Is(err, fs.ErrPermission) {
+				add(c.rel(dir), "permission denied")
+			}
+			matches, _ := filepath.Glob(full)
+			for _, m := range matches {
+				st, err := os.Lstat(m)
+				if err != nil || st.Mode()&fs.ModeSymlink == 0 {
+					continue
+				}
+				// The patterns reach a linked directory's files by name.
+				if to, err := os.Stat(m); err == nil && to.IsDir() {
+					continue
+				}
+				if target, err := os.Readlink(m); err == nil && !ordinaryLink(target) {
+					add(c.rel(m), "a symlink to "+target+", not followed")
+				}
+			}
+		}
+	}
+	return out
+}
+
+// ordinaryLink reports whether a symlink is one systemctl makes: to an
+// installed unit, or to /dev/null for a masked one. Container images also link
+// their logs to the standard streams.
+func ordinaryLink(target string) bool {
+	for _, dir := range []string{"/usr/lib/systemd/", "/lib/systemd/", "/etc/systemd/", "/dev/std"} {
+		if strings.HasPrefix(target, dir) && filepath.Clean(target) == target {
+			return true
+		}
+	}
+	return target == "/dev/null"
+}
+
+// summarize joins the first few reasons and counts the rest.
+func summarize(reasons []string) string {
+	const shown = 10
+	if len(reasons) <= shown {
+		return strings.Join(reasons, "; ")
+	}
+	return fmt.Sprintf("%s; and %d more", strings.Join(reasons[:shown], "; "), len(reasons)-shown)
+}
+
+// rel is the host path of a file under the collection root.
+func (c *collector) rel(full string) string {
+	return "/" + strings.TrimPrefix(strings.TrimPrefix(full, filepath.Clean(c.opts.Root)), "/")
 }
 
 // homes lists home directories from /etc/passwd, root's included.
@@ -470,20 +593,25 @@ func (c *collector) homeGlobs(rels ...string) []string {
 func (c *collector) homeLinks(phase int) {
 	a := Artifact{Name: "history-links", Path: c.next("history-links", "tsv"), Phase: phase, Kind: "walk"}
 	var b strings.Builder
+	var missed []string
 	for _, h := range c.homes() {
 		for _, f := range []string{".bash_history", ".zsh_history", ".ash_history", ".mysql_history"} {
 			p := filepath.Join(h, f)
 			st, err := os.Lstat(c.host(p))
 			if err != nil {
+				if !absent(err) {
+					missed = append(missed, p+": "+reason(err))
+				}
 				continue
 			}
 			target := ""
 			if st.Mode()&fs.ModeSymlink != 0 {
 				target, _ = os.Readlink(c.host(p))
 			}
-			fmt.Fprintf(&b, "%s\t%d\t%s\n", p, st.Size(), target)
+			fmt.Fprintf(&b, "%s\t%d\t%s\n", field(p), st.Size(), field(target))
 		}
 	}
+	a.Error = summarize(missed)
 	c.record(a, []byte(b.String()))
 }
 
@@ -526,24 +654,34 @@ type fileStat struct {
 
 const walkHeader = "path\tmode\tuid\tsize\tmtime\tctime\n"
 
+// field keeps a name chosen by another account from ending its row early, which
+// would hide the file or forge a second row.
+func field(s string) string { return fieldEscaper.Replace(s) }
+
+var fieldEscaper = strings.NewReplacer("\t", `\t`, "\n", `\n`, "\r", `\r`)
+
 func walkRow(p string, st fileStat, m fs.FileMode) string {
-	return fmt.Sprintf("%s\t%s\t%d\t%d\t%s\t%s\n", p, m, st.uid, st.size,
+	return fmt.Sprintf("%s\t%s\t%d\t%d\t%s\t%s\n", field(p), m, st.uid, st.size,
 		st.mtime.Format(time.RFC3339), st.ctime.Format(time.RFC3339))
 }
 
 // walk lists files under roots that keep matches, without crossing into
 // another filesystem from each root. It returns the matching host paths.
-func (c *collector) walk(phase int, name string, roots []string, keep func(fileStat, fs.FileMode) bool) []string {
+func (c *collector) walk(ctx context.Context, phase int, name string, roots []string, keep func(fileStat, fs.FileMode) bool) []string {
 	a := Artifact{Name: name, Path: c.next(name, "tsv"), Phase: phase, Kind: "walk", Source: strings.Join(roots, " ")}
 	var (
 		b       strings.Builder
 		matched []string
 		visited int
+		missed  []string
 	)
 	b.WriteString(walkHeader)
 	errTrunc := errors.New("truncated")
 	for _, root := range roots {
 		rst, err := os.Lstat(c.host(root))
+		if err != nil && !absent(err) {
+			missed = append(missed, root+": "+reason(err))
+		}
 		if err != nil || !rst.IsDir() {
 			continue
 		}
@@ -553,10 +691,13 @@ func (c *collector) walk(phase int, name string, roots []string, keep func(fileS
 		}
 		dev := rs.dev
 		err = filepath.WalkDir(c.host(root), func(full string, d fs.DirEntry, err error) error {
+			p := c.rel(full)
 			if err != nil {
+				if !absent(err) {
+					missed = append(missed, p+": "+reason(err))
+				}
 				return nil
 			}
-			p := "/" + strings.TrimPrefix(strings.TrimPrefix(full, filepath.Clean(c.opts.Root)), "/")
 			if d.IsDir() {
 				if full == c.out || strings.HasPrefix(full+"/", c.out+"/") {
 					return filepath.SkipDir
@@ -566,6 +707,9 @@ func (c *collector) walk(phase int, name string, roots []string, keep func(fileS
 						return filepath.SkipDir
 					}
 				}
+			}
+			if ctx.Err() != nil {
+				return ctx.Err()
 			}
 			visited++
 			if visited > maxWalk {
@@ -580,6 +724,7 @@ func (c *collector) walk(phase int, name string, roots []string, keep func(fileS
 				return nil
 			}
 			if d.IsDir() && st.dev != dev {
+				missed = append(missed, p+": another filesystem, not walked")
 				return filepath.SkipDir
 			}
 			if !d.IsDir() && keep(st, info.Mode()) {
@@ -589,27 +734,51 @@ func (c *collector) walk(phase int, name string, roots []string, keep func(fileS
 			return nil
 		})
 		if errors.Is(err, errTrunc) {
-			a.Error = fmt.Sprintf("stopped after %d entries; the listing is incomplete", maxWalk)
+			missed = append([]string{fmt.Sprintf("stopped after %d entries; the listing is incomplete", maxWalk)}, missed...)
 			break
 		}
 	}
+	if ctx.Err() != nil {
+		missed = append([]string{"interrupted; the listing is incomplete"}, missed...)
+	}
+	a.Error = summarize(missed)
 	c.record(a, []byte(b.String()))
 	return matched
+}
+
+// absent reports whether a path does not exist, also because a parent, such as
+// a home of /dev/null, is not a directory.
+func absent(err error) bool {
+	return errors.Is(err, fs.ErrNotExist) || errors.Is(err, syscall.ENOTDIR)
+}
+
+// reason is an error without the path, which holds the collection root.
+func reason(err error) string {
+	var pe *fs.PathError
+	if errors.As(err, &pe) {
+		return pe.Err.Error()
+	}
+	return err.Error()
 }
 
 func (c *collector) stat(phase int, name string, paths ...string) {
 	a := Artifact{Name: name, Path: c.next(name, "tsv"), Phase: phase, Kind: "walk", Source: strings.Join(paths, " ")}
 	var b strings.Builder
+	var missed []string
 	b.WriteString(walkHeader)
 	for _, p := range paths {
 		info, err := os.Lstat(c.host(p))
 		if err != nil {
+			if !absent(err) {
+				missed = append(missed, p+": "+reason(err))
+			}
 			continue
 		}
 		if st, ok := statOf(info); ok {
 			b.WriteString(walkRow(p, st, info.Mode()))
 		}
 	}
+	a.Error = summarize(missed)
 	c.record(a, []byte(b.String()))
 }
 
@@ -626,6 +795,9 @@ func (c *collector) packageOwners(ctx context.Context, phase int, paths []string
 		return
 	}
 	ask := func(p string) (string, error) {
+		if tool[0] == "dpkg" {
+			p = dpkgLiteral.Replace(p)
+		}
 		cctx, cancel := context.WithTimeout(ctx, time.Minute)
 		defer cancel()
 		out, err := c.opts.Runner.Run(cctx, tool[0], append(tool[1:], p)...)
@@ -653,7 +825,7 @@ func (c *collector) packageOwners(ctx context.Context, phase int, paths []string
 		seen[p] = true
 		owner, err := ask(p)
 		if err != nil {
-			a.Error = err.Error()
+			a.Error = "stopped at " + p + ": " + err.Error()
 			break
 		}
 		// On a merged-/usr system dpkg still records many files under the
@@ -661,14 +833,18 @@ func (c *collector) packageOwners(ctx context.Context, phase int, paths []string
 		if alias := unmergedPath(p); owner == "-" && alias != "" {
 			owner, err = ask(alias)
 			if err != nil {
-				a.Error = err.Error()
+				a.Error = "stopped at " + p + ": " + err.Error()
 				break
 			}
 		}
-		fmt.Fprintf(&b, "%s\t%s\n", p, owner)
+		fmt.Fprintf(&b, "%s\t%s\n", field(p), owner)
 	}
 	c.record(a, []byte(b.String()))
 }
+
+// dpkgLiteral escapes the wildcards of dpkg -S. Without it a file named
+// /usr/bin/pass?d would be answered with the owner of passwd.
+var dpkgLiteral = strings.NewReplacer(`\`, `\\`, "*", `\*`, "?", `\?`, "[", `\[`)
 
 func isNotOwned(tool string, out []byte, err error) bool {
 	if err == nil {
@@ -704,6 +880,9 @@ func (c *collector) packageVerify(ctx context.Context, phase int) {
 		c.command(ctx, phase, "pkg-verify", "dpkg", "--verify")
 	case platform.Has(c.opts.Runner, "rpm"):
 		c.command(ctx, phase, "pkg-verify", "rpm", "-Va")
+	default:
+		c.record(Artifact{Name: "pkg-verify", Path: c.next("pkg-verify", "txt"), Phase: phase, Kind: "command",
+			Error: "no dpkg or rpm, so installed files were not checked against their packages"}, nil)
 	}
 }
 

@@ -8,6 +8,8 @@ import (
 	"strings"
 	"testing"
 	"time"
+
+	"github.com/seolcu/hostveil-triage/internal/triage"
 )
 
 func capture(t *testing.T, args ...string) (code int, stdout string) {
@@ -85,7 +87,7 @@ func TestParseSince(t *testing.T) {
 			t.Errorf("%s: %v %v", in, got, err)
 		}
 	}
-	for _, in := range []string{"", "0d", "-1d", "soon"} {
+	for _, in := range []string{"", "0d", "-1d", "soon", "200000d", "30501w"} {
 		if _, err := parseSince(in); err == nil {
 			t.Errorf("%q was accepted", in)
 		}
@@ -114,5 +116,18 @@ func TestAnalyzeExitsWith3OnACompromise(t *testing.T) {
 				t.Errorf("%v: exit %d, want %d", args, code, want)
 			}
 		}
+	}
+}
+
+func TestVerifySaysWhenASignatureWasNotChecked(t *testing.T) {
+	dir := t.TempDir()
+	for name, data := range map[string]string{"manifest.json": "{}", triage.SignatureFile: "{}"} {
+		if err := os.WriteFile(filepath.Join(dir, name), []byte(data), 0o600); err != nil {
+			t.Fatal(err)
+		}
+	}
+	code, out := capture(t, "verify", dir)
+	if code != 0 || !strings.Contains(out, "which was not checked") {
+		t.Errorf("exit %d, output %q", code, out)
 	}
 }
