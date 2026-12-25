@@ -278,6 +278,7 @@ func (an *analysis) kernelEBPF() {
 		UID  int    `json:"uid"`
 	}
 	if err := json.Unmarshal([]byte(text), &progs); err != nil {
+		an.b.unread[a.Path] = err.Error()
 		return
 	}
 	var ev []Evidence
@@ -509,7 +510,9 @@ func (an *analysis) containers() {
 	// 3. Check container runtime inspect for host-root/docker.sock mounts combined with privileged/host-pid.
 	if a, text, ok := an.b.one("container-inspect"); ok {
 		var infos []containerInfo
-		if err := json.Unmarshal([]byte(text), &infos); err == nil {
+		if err := json.Unmarshal([]byte(text), &infos); err != nil {
+			an.b.unread[a.Path] = err.Error()
+		} else {
 			for _, ci := range infos {
 				var risky []string
 				if ci.Privileged {

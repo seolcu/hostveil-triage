@@ -2,8 +2,10 @@ package triage
 
 import (
 	"bytes"
+	"compress/gzip"
 	"os"
 	"path/filepath"
+	"strings"
 	"testing"
 	"time"
 )
@@ -143,5 +145,55 @@ func TestATimeNoCalendarHoldsDoesNotLoseTheRun(t *testing.T) {
 	}
 	if len(res.Timeline) != 1 || res.Timeline[0].Time.Unix() != 1792500000 {
 		t.Errorf("a time in milliseconds was misread: %v", res.Timeline)
+	}
+}
+
+func gzipped(t *testing.T, content []byte) []byte {
+	t.Helper()
+	var b bytes.Buffer
+	w := gzip.NewWriter(&b)
+	_, _ = w.Write(content)
+	if err := w.Close(); err != nil {
+		t.Fatal(err)
+	}
+	return b.Bytes()
+}
+
+func TestAnArtifactThatCannotBeReadIsAGap(t *testing.T) {
+	log := []byte("2026-10-20T10:00:00+09:00 h sshd[9]: Accepted password for root from 203.0.113.9 port 1 ssh2\n")
+	whole := gzipped(t, log)
+	for what, c := range map[string]struct {
+		name, file string
+		content    []byte
+		want       bool
+	}{
+		"whole gzip":     {"auth-log", "a.log.1.gz", whole, false},
+		"empty log":      {"auth-log", "a.log", nil, false},
+		"not gzip":       {"auth-log", "a.log.1.gz", log, true},
+		"cut gzip":       {"auth-log", "a.log.1.gz", whole[:len(whole)-9], true},
+		"oversized gzip": {"auth-log", "a.log.1.gz", gzipped(t, make([]byte, maxGzipDecompress+1)), true},
+		"cut eBPF list":  {"bpftool-prog", "a.json", []byte(`[{"id":1,"type":"kpr`), true},
+		"cut containers": {"container-inspect", "a.json", []byte(`[{"name":"web"`), true},
+		"cut readiness":  {"readiness", "a.json", []byte(`[{"ID":"forensic.au`), true},
+	} {
+		t.Run(what, func(t *testing.T) {
+			res := checkAnalysis(t, oneArtifactBundle(t, c.name, c.file, c.content))
+			n := 0
+			for _, g := range res.Gaps {
+				if strings.Contains(g.Question, c.file) {
+					n++
+				}
+			}
+			if (n == 1) != c.want || n > 1 {
+				t.Errorf("%d gaps name %s, want one: %v; gaps: %v", n, c.file, c.want, res.Gaps)
+			}
+		})
+	}
+	dir := oneArtifactBundle(t, "auth-log", "a.log", log)
+	if err := os.Remove(filepath.Join(dir, "a.log")); err != nil {
+		t.Fatal(err)
+	}
+	if res := checkAnalysis(t, dir); !hasGap(res, "What does a.log say?") {
+		t.Errorf("a missing log is not a gap: %v", res.Gaps)
 	}
 }

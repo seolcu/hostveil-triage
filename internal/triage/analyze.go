@@ -33,6 +33,7 @@ type bundle struct {
 	dir     string
 	realDir string
 	m       Manifest
+	unread  map[string]string // artifact path -> why its content is not all there
 }
 
 func openBundle(dir string) (*bundle, error) {
@@ -52,7 +53,7 @@ func openBundle(dir string) (*bundle, error) {
 	if err := json.Unmarshal(b, &m); err != nil {
 		return nil, fmt.Errorf("manifest.json: %w", err)
 	}
-	bun := &bundle{dir: absDir, realDir: realDir, m: m}
+	bun := &bundle{dir: absDir, realDir: realDir, m: m, unread: map[string]string{}}
 	for _, a := range m.Artifacts {
 		if _, err := bun.artifactPath(a.Path); err != nil {
 			return nil, fmt.Errorf("manifest.json: %w", err)
@@ -153,23 +154,33 @@ func (b *bundle) one(name string) (Artifact, string, bool) {
 	return as[0], b.text(as[0]), true
 }
 
-// text reads an artifact, decompressing a rotated .gz log.
+// text reads an artifact, decompressing a rotated .gz log. What it cannot read
+// is recorded in unread, which gaps reports.
 func (b *bundle) text(a Artifact) string {
 	full, err := b.artifactPath(a.Path)
 	if err != nil {
+		b.unread[a.Path] = err.Error()
 		return ""
 	}
 	data, err := platform.ReadFileNoFollow(full, maxFileCopy)
 	if err != nil {
+		b.unread[a.Path] = err.Error()
 		return ""
 	}
 	if strings.HasSuffix(a.Path, ".gz") {
 		zr, err := gzip.NewReader(bytes.NewReader(data))
 		if err != nil {
+			b.unread[a.Path] = "decompressing it: " + err.Error()
 			return ""
 		}
 		defer func() { _ = zr.Close() }()
-		out, _ := io.ReadAll(io.LimitReader(zr, maxGzipDecompress))
+		out, err := io.ReadAll(io.LimitReader(zr, maxGzipDecompress+1))
+		if err != nil {
+			b.unread[a.Path] = "decompressing it: " + err.Error()
+		} else if len(out) > maxGzipDecompress {
+			out = out[:maxGzipDecompress]
+			b.unread[a.Path] = fmt.Sprintf("only the first %d bytes were decompressed", maxGzipDecompress)
+		}
 		return string(out)
 	}
 	return string(data)
@@ -1158,9 +1169,11 @@ func (an *analysis) gaps() {
 				Reason: "The forensic-readiness check did not finish: " + a.Error + "."})
 		}
 	}
-	if _, text, ok := an.b.one("readiness"); ok {
+	if a, text, ok := an.b.one("readiness"); ok {
 		var fs []struct{ ID, Title, Description string }
-		_ = json.Unmarshal([]byte(text), &fs)
+		if err := json.Unmarshal([]byte(text), &fs); err != nil {
+			an.b.unread[a.Path] = err.Error()
+		}
 		seen := map[string]bool{}
 		for _, f := range fs {
 			q, ok := readinessGaps[f.ID]
@@ -1178,5 +1191,9 @@ func (an *analysis) gaps() {
 	} else if first := l[0].t; !first.IsZero() && first.Sub(an.since) > 48*time.Hour {
 		an.res.Gaps = append(an.res.Gaps, Gap{Question: "Who logged in over SSH, and from where, across the whole window?",
 			Reason: "The oldest SSH log entry is from " + first.Format("2006-01-02") + "; nothing older was kept."})
+	}
+	for _, p := range sortedKeys(an.b.unread) {
+		an.res.Gaps = append(an.res.Gaps, Gap{Question: "What does " + p + " say?",
+			Reason: "The file could not be read in full: " + an.b.unread[p] + "."})
 	}
 }
