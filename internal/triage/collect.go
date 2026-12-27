@@ -10,12 +10,14 @@ import (
 	"io"
 	"io/fs"
 	"os"
+	"path"
 	"path/filepath"
 	"sort"
 	"strconv"
 	"strings"
 	"syscall"
 	"time"
+	"unicode/utf8"
 
 	"github.com/seolcu/hostveil-triage/internal/platform"
 )
@@ -471,7 +473,7 @@ func (c *collector) glob(patterns ...string) []string {
 // files copies every regular file the patterns match, byte for byte.
 func (c *collector) files(phase int, name string, patterns ...string) {
 	for _, p := range c.glob(patterns...) {
-		a := Artifact{Name: name, Path: "artifacts/files" + p, Phase: phase, Kind: "file", Source: p}
+		a := Artifact{Name: name, Path: c.fileArtifactPath(name, p), Phase: phase, Kind: "file", Source: p}
 		data, err := platform.ReadFileNoFollow(c.host(p), maxFileCopy)
 		if err != nil {
 			a.Error = err.Error()
@@ -483,6 +485,21 @@ func (c *collector) files(phase int, name string, patterns ...string) {
 		c.record(Artifact{Name: name, Path: c.next(name+"-missed", "txt"), Phase: phase, Kind: "file",
 			Source: strings.Join(patterns, " "), Error: summarize(missed)}, nil)
 	}
+}
+
+// fileArtifactPath picks the bundle path for a copied host file. Linux names
+// can hold backslashes (including systemd \x2d escapes) or non-UTF-8 bytes,
+// which manifest paths cannot carry safely, so those get a generated name.
+func (c *collector) fileArtifactPath(name, p string) string {
+	if !strings.Contains(p, `\`) && utf8.ValidString(p) {
+		return "artifacts/files" + p
+	}
+	ext := "txt"
+	switch e := strings.TrimPrefix(path.Ext(p), "."); e {
+	case "gz", "xz", "bz2", "zst":
+		ext = e
+	}
+	return c.next(name, ext)
 }
 
 // missed says which places the patterns cover but glob cannot read:
@@ -501,20 +518,38 @@ func (c *collector) missed(patterns ...string) []string {
 		if len(dirs) == 0 {
 			dirs = []string{c.host(filepath.Dir(pattern))}
 		}
+		base := filepath.Base(pattern)
 		for _, dir := range dirs {
-			full := filepath.Join(dir, filepath.Base(pattern))
 			if _, err := os.Lstat(dir); errors.Is(err, fs.ErrPermission) {
 				add(c.rel(dir), "permission denied")
 				continue
 			}
-			if !strings.ContainsAny(filepath.Base(pattern), "*?[") {
-				if _, err := os.Lstat(full); errors.Is(err, fs.ErrPermission) {
+			var matches []string
+			if !strings.ContainsAny(base, "*?[") {
+				full := filepath.Join(dir, base)
+				_, err := os.Lstat(full)
+				if errors.Is(err, fs.ErrPermission) {
 					add(c.rel(full), "permission denied")
+					continue
 				}
-			} else if _, err := os.ReadDir(dir); errors.Is(err, fs.ErrPermission) {
-				add(c.rel(dir), "permission denied")
+				if err == nil {
+					matches = []string{full}
+				}
+			} else {
+				entries, err := os.ReadDir(dir)
+				if errors.Is(err, fs.ErrPermission) {
+					add(c.rel(dir), "permission denied")
+					continue
+				}
+				if err != nil {
+					continue
+				}
+				for _, e := range entries {
+					if ok, _ := filepath.Match(base, e.Name()); ok {
+						matches = append(matches, filepath.Join(dir, e.Name()))
+					}
+				}
 			}
-			matches, _ := filepath.Glob(full)
 			for _, m := range matches {
 				st, err := os.Lstat(m)
 				if err != nil || st.Mode()&fs.ModeSymlink == 0 {
