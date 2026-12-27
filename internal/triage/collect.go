@@ -17,6 +17,7 @@ import (
 	"strings"
 	"syscall"
 	"time"
+	"unicode/utf8"
 
 	"github.com/seolcu/hostveil-triage/internal/platform"
 )
@@ -487,10 +488,10 @@ func (c *collector) files(phase int, name string, patterns ...string) {
 }
 
 // fileArtifactPath picks the bundle path for a copied host file. Linux names
-// can hold backslashes (including systemd \x2d escapes), which manifest paths
-// refuse, so those files use a generated name preserving any log archive suffix.
+// can hold backslashes (including systemd \x2d escapes) or non-UTF-8 bytes,
+// which manifest paths cannot carry safely, so those get a generated name.
 func (c *collector) fileArtifactPath(name, p string) string {
-	if !strings.Contains(p, `\`) {
+	if !strings.Contains(p, `\`) && utf8.ValidString(p) {
 		return "artifacts/files" + p
 	}
 	ext := "txt"
@@ -517,20 +518,38 @@ func (c *collector) missed(patterns ...string) []string {
 		if len(dirs) == 0 {
 			dirs = []string{c.host(filepath.Dir(pattern))}
 		}
+		base := filepath.Base(pattern)
 		for _, dir := range dirs {
-			full := filepath.Join(dir, filepath.Base(pattern))
 			if _, err := os.Lstat(dir); errors.Is(err, fs.ErrPermission) {
 				add(c.rel(dir), "permission denied")
 				continue
 			}
-			if !strings.ContainsAny(filepath.Base(pattern), "*?[") {
-				if _, err := os.Lstat(full); errors.Is(err, fs.ErrPermission) {
+			var matches []string
+			if !strings.ContainsAny(base, "*?[") {
+				full := filepath.Join(dir, base)
+				_, err := os.Lstat(full)
+				if errors.Is(err, fs.ErrPermission) {
 					add(c.rel(full), "permission denied")
+					continue
 				}
-			} else if _, err := os.ReadDir(dir); errors.Is(err, fs.ErrPermission) {
-				add(c.rel(dir), "permission denied")
+				if err == nil {
+					matches = []string{full}
+				}
+			} else {
+				entries, err := os.ReadDir(dir)
+				if errors.Is(err, fs.ErrPermission) {
+					add(c.rel(dir), "permission denied")
+					continue
+				}
+				if err != nil {
+					continue
+				}
+				for _, e := range entries {
+					if ok, _ := filepath.Match(base, e.Name()); ok {
+						matches = append(matches, filepath.Join(dir, e.Name()))
+					}
+				}
 			}
-			matches, _ := filepath.Glob(full)
 			for _, m := range matches {
 				st, err := os.Lstat(m)
 				if err != nil || st.Mode()&fs.ModeSymlink == 0 {
