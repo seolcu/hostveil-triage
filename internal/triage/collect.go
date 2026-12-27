@@ -10,6 +10,7 @@ import (
 	"io"
 	"io/fs"
 	"os"
+	"path"
 	"path/filepath"
 	"sort"
 	"strconv"
@@ -471,7 +472,7 @@ func (c *collector) glob(patterns ...string) []string {
 // files copies every regular file the patterns match, byte for byte.
 func (c *collector) files(phase int, name string, patterns ...string) {
 	for _, p := range c.glob(patterns...) {
-		a := Artifact{Name: name, Path: "artifacts/files" + p, Phase: phase, Kind: "file", Source: p}
+		a := Artifact{Name: name, Path: c.fileArtifactPath(name, p), Phase: phase, Kind: "file", Source: p}
 		data, err := platform.ReadFileNoFollow(c.host(p), maxFileCopy)
 		if err != nil {
 			a.Error = err.Error()
@@ -483,6 +484,21 @@ func (c *collector) files(phase int, name string, patterns ...string) {
 		c.record(Artifact{Name: name, Path: c.next(name+"-missed", "txt"), Phase: phase, Kind: "file",
 			Source: strings.Join(patterns, " "), Error: summarize(missed)}, nil)
 	}
+}
+
+// fileArtifactPath picks the bundle path for a copied host file. Linux names
+// can hold backslashes (including systemd \x2d escapes), which manifest paths
+// refuse, so those files use a generated name preserving any log archive suffix.
+func (c *collector) fileArtifactPath(name, p string) string {
+	if !strings.Contains(p, `\`) {
+		return "artifacts/files" + p
+	}
+	ext := "txt"
+	switch e := strings.TrimPrefix(path.Ext(p), "."); e {
+	case "gz", "xz", "bz2", "zst":
+		ext = e
+	}
+	return c.next(name, ext)
 }
 
 // missed says which places the patterns cover but glob cannot read:
