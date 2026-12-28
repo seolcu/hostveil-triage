@@ -730,23 +730,37 @@ var (
 	exportPath     = regexp.MustCompile(`(?i)/(?:export|download|backup|dump)(?:/|\b)`)
 )
 
-// matchAccessLine splits a combined log line. spacedUserLine reads only what
-// accessLine cannot, or took for a virtual host: a bare IPv6 client's address.
-func matchAccessLine(l string) []string {
+// matchAccessLine splits a combined log line and reads its time; the fields are
+// nil when it cannot. spacedUserLine reads what accessLine cannot: also where
+// that took a "[" in the user name for the time, or an IPv6 client for a host.
+func matchAccessLine(l string) ([]string, time.Time) {
 	if !strings.Contains(l, `] "`) {
-		return nil
+		return nil, time.Time{}
 	}
 	m := accessLine.FindStringSubmatch(l)
-	if m != nil {
+	t, ok := accessTime(m)
+	if ok {
 		first, rest, _ := strings.Cut(l, " ")
 		if m[1] != "-" || net.ParseIP(first) == nil || strings.HasPrefix(rest, "- - ") {
-			return m
+			return m, t
 		}
 	}
-	if s := spacedUserLine.FindStringSubmatch(l); s != nil {
-		return s
+	s := spacedUserLine.FindStringSubmatch(l)
+	if st, sok := accessTime(s); sok {
+		return s, st
 	}
-	return m
+	if ok {
+		return m, t
+	}
+	return nil, time.Time{}
+}
+
+func accessTime(m []string) (time.Time, bool) {
+	if m == nil {
+		return time.Time{}, false
+	}
+	t, err := time.Parse("02/Jan/2006:15:04:05 -0700", m[2])
+	return t, err == nil
 }
 
 type hit struct {
@@ -769,12 +783,8 @@ func (an *analysis) webHits() []hit {
 				out = append(out, jh)
 				continue
 			}
-			m := matchAccessLine(l)
-			if m == nil {
-				continue
-			}
-			t, err := time.Parse("02/Jan/2006:15:04:05 -0700", m[2])
-			if err != nil || t.Before(an.since) {
+			m, t := matchAccessLine(l)
+			if m == nil || t.Before(an.since) {
 				continue
 			}
 			st, _ := strconv.Atoi(m[5])

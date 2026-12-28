@@ -280,3 +280,28 @@ func TestAUserAgentEndingInABackslashKeepsTheRequestSize(t *testing.T) {
 		t.Errorf("request size %d, want 70000", n)
 	}
 }
+
+// A "[" in the user name looks like the start of the time.
+func TestABracketInTheUserNameDoesNotHideARequest(t *testing.T) {
+	const rest = ` [20/Oct/2026:10:00:00 +0000] "GET /uploads/s.php HTTP/1.1" 200 3 "-" "curl"`
+	for start, ip := range map[string]string{
+		`203.0.113.9 - x [b`:                 "203.0.113.9",
+		`203.0.113.9 - a [b c`:               "203.0.113.9",
+		`203.0.113.9 - x [b [c`:              "203.0.113.9",
+		`- - x [b`:                           "-",
+		`ex.com:443 203.0.113.9 - x [b`:      "203.0.113.9",
+		`2001:db8::9 - a [b c`:               "2001:db8::9",
+		`ex.com:443 2001:db8::9 - [b c`:      "2001:db8::9",
+		`203.0.113.9 - x [01/Jan/2000 +0000`: "203.0.113.9",
+	} {
+		res := analyzeFiles(t, []Artifact{{Name: "web-log", Path: "a/access.log", Source: "/var/log/nginx/access.log"}},
+			map[string]string{"a/access.log": start + rest + "\n"})
+		got := ""
+		if len(res.Timeline) == 1 {
+			_, got, _ = strings.Cut(res.Timeline[0].What, " from ")
+		}
+		if got != ip {
+			t.Errorf("%s: address %q, want %q", start, got, ip)
+		}
+	}
+}
