@@ -119,6 +119,40 @@ func TestAnalyzeExitsWith3OnACompromise(t *testing.T) {
 	}
 }
 
+func TestDiffExitCodeTellsMissingEvidenceFromNoChanges(t *testing.T) {
+	const root, toor = "root:x:0:0::/root:/bin/sh\n", "toor:x:0:0::/root:/bin/sh\n"
+	bundle := func(passwd, ssError string) string {
+		dir := t.TempDir()
+		manifest := `{"artifacts":[{"name":"passwd","path":"passwd"},{"name":"ss","path":"ss","error":"` + ssError + `"},` +
+			`{"name":"suid","path":"suid"},{"name":"lsmod","path":"lsmod"},{"name":"pkg-verify","path":"verify"}]}`
+		for name, text := range map[string]string{"manifest.json": manifest, "passwd": passwd, "ss": "", "suid": "path\n", "lsmod": "Module\n", "verify": ""} {
+			if err := os.WriteFile(filepath.Join(dir, name), []byte(text), 0o600); err != nil {
+				t.Fatal(err)
+			}
+		}
+		return dir
+	}
+	base := bundle(root, "")
+	for _, tc := range []struct {
+		name, curr string
+		code       int
+		want, not  string
+	}{
+		{"no changes", bundle(root, ""), 0, "No changes since the baseline.", "ss is not installed"},
+		{"missing evidence", bundle(root, "ss is not installed"), 4, "ss is not installed", "No changes since the baseline."},
+		{"compromise and missing evidence", bundle(root+toor, "ss is not installed"), 3, "ss is not installed", "No changes since the baseline."},
+	} {
+		code, out := capture(t, "diff", base, tc.curr)
+		if code != tc.code || !strings.Contains(out, tc.want) || strings.Contains(out, tc.not) {
+			t.Errorf("%s: exit %d, want %d; output %q", tc.name, code, tc.code, out)
+		}
+		code, out = capture(t, "diff", "--json", base, tc.curr)
+		if code != tc.code || strings.Contains(out, `"gaps": []`) != (tc.want != "ss is not installed") {
+			t.Errorf("%s, JSON: exit %d, want %d; output %s", tc.name, code, tc.code, out)
+		}
+	}
+}
+
 func TestVerifySaysWhenASignatureWasNotChecked(t *testing.T) {
 	dir := t.TempDir()
 	for name, data := range map[string]string{"manifest.json": "{}", triage.SignatureFile: "{}"} {

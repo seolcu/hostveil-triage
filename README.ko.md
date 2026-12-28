@@ -47,10 +47,12 @@ sudo hostveil triage --out /mnt/usb/evidence --since 30d
 |---|---|
 | `hostveil triage verify DIR` | 파일을 다시 해시해 바뀌거나, 없어지거나, 추가된 파일을 알려 줍니다. `--pub-key`로 서명을, `--tsa-ca`로 타임스탬프를 확인합니다. |
 | `hostveil triage analyze DIR` | 번들만 읽고 보고서를 다시 만듭니다. 시간대가 없는 로그 시각은 수집한 서버의 시간대로 읽습니다. |
-| `hostveil triage diff BASE CURRENT` | 두 번들을 비교해 새 계정, SSH 키, 자동 실행 파일, setuid 프로그램, 열린 포트, 커널 모듈, 컨테이너, 변경된 패키지를 보여 줍니다. |
+| `hostveil triage diff BASE CURRENT` | 두 번들을 비교해 새 계정, SSH 키, 자동 실행 파일, setuid 프로그램, 열린 포트, 커널 모듈, 컨테이너, 변경된 패키지를 보여 줍니다. 한쪽 번들에라도 없는 증거는 따로 적습니다. |
 | `hostveil triage keygen` | Ed25519 키 쌍을 만듭니다. |
 | `hostveil triage seal DIR` | 다른 컴퓨터로 복사한 번들에 서명하거나 타임스탬프를 받습니다. 조사 대상 서버에 개인키를 둘 필요가 없습니다. |
 | `hostveil triage export DIR` | CASE/UCO JSON-LD 문서로 내보냅니다. |
+
+`diff`의 종료 코드는 비교 결과를 나타냅니다. 모든 증거를 비교했고 침해 흔적이 없으면 0, 변경 가운데 침해 흔적이 있으면 3, 침해 흔적은 없지만 비교하지 못한 증거가 있으면 4입니다. `--json` 출력의 `gaps`에는 비교하지 못한 증거와 그 증거가 없는 번들, 이유가 들어갑니다. 기준 번들에 비교할 목록이 없으면 어떤 패키지에도 속하지 않는 setuid 프로그램처럼 그 자체로 침해 흔적인 항목만 변경으로 보고하고, 나머지는 `gaps`의 `uncompared`에 적습니다. root 권한 없이 수집한 번들은 읽지 못한 파일이 많아 대개 4가 나옵니다.
 
 수집이 끝나면 `manifest.json`의 SHA-256이 출력됩니다. 이 값은 해당 서버에서 접근할 수 없는 곳에 적어 두세요. root 권한을 얻은 침입자는 증거와 매니페스트를 함께 고칠 수 있는데, 적어 둔 값과 비교하면 알아챌 수 있습니다.
 

@@ -40,7 +40,8 @@ Usage:
   hostveil triage version                 Print the version
 
 Run a subcommand with --help for its flags. Exit code 3 means the bundle shows
-a sign of compromise.
+a sign of compromise. Exit code 4 from diff means it found none, but one of the
+bundles lacks evidence, so the comparison is incomplete.
 
 Collection flags:
 `
@@ -286,7 +287,13 @@ func cmdDiff(args []string) int {
 	} else {
 		fmt.Print(triage.DiffReport(res))
 	}
-	return compromiseCode(res)
+	if code := compromiseCode(res); code != 0 {
+		return code
+	}
+	if len(res.Gaps) > 0 {
+		return 4
+	}
+	return 0
 }
 
 func cmdKeygen(args []string) int {

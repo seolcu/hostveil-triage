@@ -26,6 +26,20 @@ type DiffResult struct {
 	BaselineUTC  time.Time    `json:"baseline_utc"`
 	CurrentUTC   time.Time    `json:"current_utc"`
 	Changes      []DiffChange `json:"changes"`
+	Gaps         []DiffGap    `json:"gaps"`
+}
+
+// DiffGap is evidence one bundle lacks or holds only in part, so a change in it
+// may be missing from Changes.
+type DiffGap struct {
+	Category string `json:"category"` // as in DiffChange
+	Bundle   string `json:"bundle"`   // baseline, current
+	Artifact string `json:"artifact"` // logical name in the manifest
+	Source   string `json:"source,omitempty"`
+	Reason   string `json:"reason"`
+	// Uncompared is what the current bundle lists here and the baseline cannot
+	// say anything about.
+	Uncompared []string `json:"uncompared,omitempty"`
 }
 
 // Counts returns how many diff changes carry each verdict.
@@ -37,10 +51,31 @@ func (d DiffResult) Counts() map[Verdict]int {
 	return out
 }
 
+// diffListings are the artifacts that list one kind of thing each. Collection
+// records all of them except container-ps, which a host without a container
+// runtime does not have.
+var diffListings = []struct {
+	name, category string
+	header         int // lines before the first row
+	optional       bool
+	diff           func(base, curr *bundle, res *DiffResult)
+}{
+	{name: "passwd", category: "account", diff: diffAccounts},
+	{name: "preload", category: "preload", optional: true, diff: diffPreload},
+	{name: "suid", category: "suid", header: 1, diff: diffSUID},
+	{name: "ss", category: "socket", diff: diffListeningSockets},
+	{name: "lsmod", category: "kernel-module", header: 1, diff: diffKernelModules},
+	{name: "container-ps", category: "container", optional: true, diff: diffContainers},
+	{name: "pkg-verify", category: "package", diff: diffPackageVerify},
+}
+
+// diffFiles are the start-up files compared by path and hash.
+var diffFiles = []string{"cron", "unit", "user-unit", "sudoers", "sshd-dropin", "profile"}
+
 // Diff compares two evidence bundles offline and reports state changes
 // against the baseline: accounts, SSH keys, persistence files, setuid
 // binaries, listening sockets, kernel modules, containers, and package
-// verification findings.
+// verification findings. Evidence that either bundle lacks becomes a gap.
 func Diff(baselineDir, currentDir string) (*DiffResult, error) {
 	base, err := openBundle(baselineDir)
 	if err != nil {
@@ -56,22 +91,46 @@ func Diff(baselineDir, currentDir string) (*DiffResult, error) {
 		CurrentHost:  curr.m.Host,
 		BaselineUTC:  base.m.StartedUTC,
 		CurrentUTC:   curr.m.StartedUTC,
+		Changes:      []DiffChange{},
+		Gaps:         []DiffGap{},
 	}
 
-	diffAccounts(base, curr, res)
-	diffAuthorizedKeys(base, curr, res)
-	diffArtifactSet(base, curr, "cron", "persistence", Suspicious, res)
-	diffArtifactSet(base, curr, "unit", "persistence", Suspicious, res)
-	diffArtifactSet(base, curr, "user-unit", "persistence", Suspicious, res)
-	diffArtifactSet(base, curr, "sudoers", "persistence", Suspicious, res)
-	diffArtifactSet(base, curr, "sshd-dropin", "persistence", Suspicious, res)
-	diffArtifactSet(base, curr, "profile", "persistence", Suspicious, res)
-	diffPreload(base, curr, res)
-	diffSUID(base, curr, res)
-	diffListeningSockets(base, curr, res)
-	diffKernelModules(base, curr, res)
-	diffContainers(base, curr, res)
-	diffPackageVerify(base, curr, res)
+	for _, l := range diffListings {
+		b, c := diffGaps(base, curr, l.name, l.category, l.optional)
+		found := &DiffResult{}
+		if curr.listed(l.name, l.header) {
+			l.diff(base, curr, found)
+		}
+		// Against a listing that was never made everything looks new, so only
+		// what is a sign of compromise by itself counts as a change.
+		if !base.listed(l.name, l.header) {
+			owners := packageOwnerMap(curr)
+			for _, ch := range found.Changes {
+				if compromiseByItself(ch, owners) {
+					res.addChanges(true, ch)
+				} else if ch.Action != "removed" {
+					b[0].Uncompared = append(b[0].Uncompared, ch.Subject)
+				}
+			}
+			sort.Strings(b[0].Uncompared)
+		} else {
+			res.addChanges(len(b) > 0, found.Changes...)
+		}
+		res.Gaps = append(append(res.Gaps, b...), c...)
+	}
+
+	b, c := diffGaps(base, curr, "authorized_keys", "ssh-key", true)
+	found := &DiffResult{}
+	diffAuthorizedKeys(base, curr, found, b)
+	res.addChanges(len(b) > 0, found.Changes...)
+	res.Gaps = append(append(res.Gaps, b...), c...)
+	for _, name := range diffFiles {
+		b, c := diffGaps(base, curr, name, "persistence", true)
+		found := &DiffResult{}
+		diffArtifactSet(base, curr, name, "persistence", Suspicious, found)
+		res.addChanges(len(b) > 0, found.Changes...)
+		res.Gaps = append(append(res.Gaps, b...), c...)
+	}
 
 	sort.SliceStable(res.Changes, func(i, j int) bool {
 		if res.Changes[i].Verdict.rank() != res.Changes[j].Verdict.rank() {
@@ -83,6 +142,113 @@ func Diff(baselineDir, currentDir string) (*DiffResult, error) {
 		return res.Changes[i].Subject < res.Changes[j].Subject
 	})
 	return res, nil
+}
+
+// addChanges adds changes, and says so on each one that an incomplete baseline
+// may only have failed to list.
+func (d *DiffResult) addChanges(incomplete bool, changes ...DiffChange) {
+	for _, ch := range changes {
+		if incomplete && ch.Before == "" {
+			ch.Detail += " The baseline is incomplete here, so this may be older."
+		}
+		d.Changes = append(d.Changes, ch)
+	}
+}
+
+// compromiseByItself reports whether a healthy host never has what the change
+// shows, whatever the baseline held. The setuid rule is the one analyze has;
+// where the owner is unknown, the directory decides.
+func compromiseByItself(ch DiffChange, owners map[string]string) bool {
+	switch ch.Category {
+	case "package", "preload":
+		return true
+	case "account":
+		return ch.Verdict == Compromise && ch.Subject != "root"
+	case "suid":
+		owner, known := owners[ch.Subject]
+		return owner == "-" || (!known && !programDir(ch.Subject))
+	}
+	return false
+}
+
+func packageOwnerMap(b *bundle) map[string]string {
+	out := map[string]string{}
+	if _, text, ok := b.one("pkg-owner"); ok {
+		for _, l := range lines(text) {
+			if p, owner, ok := strings.Cut(l, "\t"); ok {
+				out[p] = owner
+			}
+		}
+	}
+	return out
+}
+
+// diffGaps says why the artifacts with this name cannot answer in full, for
+// each bundle.
+func diffGaps(base, curr *bundle, name, category string, optional bool) (b, c []DiffGap) {
+	b, inBase := base.gapsIn("baseline", name, category)
+	c, inCurr := curr.gapsIn("current", name, category)
+	if !inBase && !optional {
+		b = append(b, DiffGap{Category: category, Bundle: "baseline", Artifact: name, Reason: "the bundle does not have this evidence"})
+	}
+	// Collection records nothing for a host without a container runtime, and a
+	// runtime that was there before may have been removed or hidden.
+	if !inCurr && (!optional || (name == "container-ps" && inBase)) {
+		c = append(c, DiffGap{Category: category, Bundle: "current", Artifact: name, Reason: "the bundle does not have this evidence"})
+	}
+	return b, c
+}
+
+func (b *bundle) gapsIn(side, name, category string) (out []DiffGap, found bool) {
+	for _, a := range b.m.Artifacts {
+		if a.Name != name {
+			continue
+		}
+		found = true
+		reason := a.Error
+		switch {
+		case name == "pkg-verify" && ordinaryExit(a):
+			reason = "" // it exits non-zero when it lists a changed file
+		case name == "container-ps" && strings.HasPrefix(reason, containersCapped):
+			reason = "" // the listing itself names every container
+		}
+		// Start-up files are compared by the hash in the manifest alone.
+		if reason == "" && category != "persistence" {
+			b.text(a)
+			reason = b.unread[a.Path]
+		}
+		if reason != "" {
+			out = append(out, DiffGap{Category: category, Bundle: side, Artifact: name, Source: a.Source, Reason: reason})
+		}
+	}
+	return out, found
+}
+
+// listed reports whether a listing was made, if only in part. A walk that
+// skipped a directory and matched nothing was made; one that was interrupted
+// before its first match, or a failed command without output, was not.
+func (b *bundle) listed(name string, header int) bool {
+	gaps, found := b.gapsIn("", name, "")
+	if len(gaps) == 0 {
+		return found || name == "preload" || name == "container-ps"
+	}
+	_, text, _ := b.one(name)
+	text = strings.TrimSpace(text)
+	if text == "" {
+		return false
+	}
+	return len(lines(text)) > header || (name == "suid" && !strings.HasPrefix(gaps[0].Reason, walkInterrupted))
+}
+
+// failedSources are the files a bundle names but does not hold.
+func (b *bundle) failedSources(name string) map[string]bool {
+	out := map[string]bool{}
+	for _, a := range b.m.Artifacts {
+		if a.Name == name && (a.Error != "" || b.unread[a.Path] != "") {
+			out[a.Source] = true
+		}
+	}
+	return out
 }
 
 func diffAccounts(base, curr *bundle, res *DiffResult) {
@@ -153,10 +319,21 @@ func parsePasswdMap(b *bundle) map[string]passwdEntry {
 	return out
 }
 
-func diffAuthorizedKeys(base, curr *bundle, res *DiffResult) {
+// diffAuthorizedKeys compares key files. Keys in a file the baseline names but
+// could not read go into its gap.
+func diffAuthorizedKeys(base, curr *bundle, res *DiffResult, gaps []DiffGap) {
 	bKeys := collectKeyLines(base)
 	cKeys := collectKeyLines(curr)
+	bFailed, cFailed := base.failedSources("authorized_keys"), curr.failedSources("authorized_keys")
 	for src, keys := range cKeys {
+		if bFailed[src] {
+			for i := range gaps {
+				if gaps[i].Source == src {
+					gaps[i].Uncompared = sortedKeys(keys)
+				}
+			}
+			continue
+		}
 		prev := bKeys[src]
 		for k := range keys {
 			if !prev[k] {
@@ -172,7 +349,11 @@ func diffAuthorizedKeys(base, curr *bundle, res *DiffResult) {
 		}
 	}
 	for src, prev := range bKeys {
-		cur := cKeys[src]
+		cur, held := cKeys[src]
+		// A file the current bundle lacks may be one it could not read.
+		if bFailed[src] || cFailed[src] || (!held && len(cFailed) > 0) {
+			continue
+		}
 		for k := range prev {
 			if !cur[k] {
 				res.Changes = append(res.Changes, DiffChange{
@@ -213,7 +394,11 @@ func diffArtifactSet(base, curr *bundle, name, category string, verdict Verdict,
 	for _, a := range curr.all(name) {
 		cMap[a.Source] = a
 	}
+	bFailed, cFailed := base.failedSources(name), curr.failedSources(name)
 	for src, ca := range cMap {
+		if bFailed[src] || cFailed[src] {
+			continue
+		}
 		ba, existed := bMap[src]
 		if !existed {
 			res.Changes = append(res.Changes, DiffChange{
@@ -455,18 +640,35 @@ func DiffReport(d *DiffResult) string {
 	fmt.Fprintf(&b, "# Changes since the baseline: %s to %s\n\n", Printable(d.BaselineHost), Printable(d.CurrentHost))
 	fmt.Fprintf(&b, "Baseline: %s (UTC)\nCurrent:  %s (UTC)\n\n",
 		d.BaselineUTC.Format(time.RFC3339), d.CurrentUTC.Format(time.RFC3339))
-	if len(d.Changes) == 0 {
+	switch {
+	case len(d.Changes) == 0 && len(d.Gaps) == 0:
 		b.WriteString("No changes since the baseline.\n")
 		return b.String()
+	case len(d.Changes) == 0:
+		b.WriteString("No changes in the evidence that could be compared. The comparison is incomplete, so a change may have been missed.\n")
+	default:
+		fmt.Fprintf(&b, "| Verdict | Changes |\n|---|---|\n| compromise | %d |\n| suspicious | %d |\n| info | %d |\n\n",
+			c[Compromise], c[Suspicious], c[Attempt])
 	}
-	fmt.Fprintf(&b, "| Verdict | Changes |\n|---|---|\n| compromise | %d |\n| suspicious | %d |\n| info | %d |\n\n",
-		c[Compromise], c[Suspicious], c[Attempt])
 	for _, ch := range d.Changes {
 		label := string(ch.Verdict)
 		if ch.Verdict == Attempt {
 			label = "info"
 		}
 		fmt.Fprintf(&b, "- **%s** [%s/%s] `%s`: %s\n", label, ch.Category, ch.Action, oneLine(ch.Subject), Printable(ch.Detail))
+	}
+	if len(d.Gaps) > 0 {
+		b.WriteString("\n## Evidence that could not be compared in full\n\n")
+		for _, g := range d.Gaps {
+			what := g.Artifact
+			if g.Source != "" {
+				what += " " + g.Source
+			}
+			fmt.Fprintf(&b, "- [%s] %s bundle, `%s`: %s\n", g.Category, g.Bundle, oneLine(what), oneLine(g.Reason))
+			for _, item := range g.Uncompared {
+				fmt.Fprintf(&b, "  - in the current bundle: `%s`\n", oneLine(item))
+			}
+		}
 	}
 	return b.String()
 }

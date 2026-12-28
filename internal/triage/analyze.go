@@ -372,49 +372,173 @@ func loginShells(passwd string) map[string]bool {
 // --- ssh -----------------------------------------------------------------
 
 var (
-	sshRepeat   = regexp.MustCompile(`^message repeated (\d+) times: \[ ?(.*?) ?\]\s*$`)
-	sshAccepted = regexp.MustCompile(`^Accepted (\S+) for (\S+) from (\S+) port \d+(?: ssh2)?(?:: \S+ (SHA256:\S+))?`)
+	sshRepeat = regexp.MustCompile(`^message repeated (\d+) times: \[ ?(.*?) ?\]\s*$`)
+	// sshd writes "for <user> from <address> port <n> ssh2", then for a key
+	// ": <type> <fingerprint>" and for a certificate also its ID.
+	sshFailedKnown   = regexp.MustCompile(`^Failed \S+ for \S+ from (\S+) port (\d+)(?: ssh2)?(?:: (.*))?$`)
+	sshFailedUnknown = regexp.MustCompile(`^Failed \S+ for invalid user .* from (\S+) port (\d+) ssh2(?:: (.*))?$`)
+	sshAccepted      = regexp.MustCompile(`^Accepted (\S+) for (\S+) from (\S+) port \d+(?: ssh2)?(?:: \S+ (SHA256:\S+))?`)
 )
 
-// failedFrom returns the address a failed attempt came from. Whoever connects
-// chooses the user name, spaces included, so the address is the one after the
-// last "from", which sshd writes.
-func failedFrom(msg string) (string, bool) {
-	kind, _, _ := strings.Cut(msg, " for ")
-	if kind != "Failed password" && kind != "Failed publickey" &&
-		!strings.HasPrefix(kind, "Failed keyboard-interactive") && !strings.HasPrefix(msg, "Invalid user ") {
-		return "", false
-	}
-	i := strings.LastIndex(msg, " from ")
-	if i < 0 {
-		return "", false
-	}
-	ip, _, _ := strings.Cut(msg[i+len(" from "):], " ")
-	return ip, ip != ""
+// sshFailure is one line sshd logged about a login that failed.
+type sshFailure struct {
+	ip, port string // port is empty in the "Invalid user" line of older versions
+	opening  bool   // "Invalid user", logged once at the start of a connection
+	unknown  bool   // the user name does not exist
+	key      string // the fingerprint of a refused public key, when logged
 }
 
-// sshMessage returns what sshd logged on a line and how many times. rsyslog
-// folds identical messages into "message repeated 2 times: [ ... ]".
-func sshMessage(line string) (msg string, n int, ok bool) {
+// failedLogin reads a failed attempt. Whoever connects chooses the name of an
+// unknown user and the ID of a certificate, spaces included. opened is the
+// address and port of the "Invalid user" line of the same connection, which
+// ends with them and so tells the real address from one in either text.
+func failedLogin(msg string, opened sshFailure) (f sshFailure, ok bool) {
+	if strings.HasPrefix(msg, "Invalid user ") {
+		i := strings.LastIndex(msg, " from ")
+		if i < 0 {
+			return f, false
+		}
+		ip, rest, _ := strings.Cut(msg[i+len(" from "):], " ")
+		f = sshFailure{ip: ip, opening: true, unknown: true}
+		if port, ok := strings.CutPrefix(rest, "port "); ok {
+			f.port, _, _ = strings.Cut(port, " ")
+		}
+		return f, f.ip != ""
+	}
+	method, rest, _ := strings.Cut(msg, " for ")
+	isKey := method == "Failed publickey"
+	if !isKey && method != "Failed password" && !strings.HasPrefix(method, "Failed keyboard-interactive") {
+		return f, false
+	}
+	f.unknown = strings.HasPrefix(rest, "invalid user ")
+	var info string
+	if _, after, found := strings.Cut(rest, " from "+opened.ip+" port "+opened.port+" ssh2"); f.unknown && opened.port != "" && found {
+		f.ip, f.port, info = opened.ip, opened.port, strings.TrimPrefix(after, ": ")
+	} else {
+		re := sshFailedKnown
+		if f.unknown {
+			re = sshFailedUnknown
+		}
+		if m := re.FindStringSubmatch(msg); m != nil {
+			f.ip, f.port, info = m[1], m[2], m[3]
+		} else if i := strings.LastIndex(rest, " from "); i >= 0 {
+			f.ip, _, _ = strings.Cut(rest[i+len(" from "):], " ")
+		}
+	}
+	if w := strings.Fields(info); isKey && len(w) >= 2 {
+		f.key = w[1]
+	}
+	return f, f.ip != ""
+}
+
+// sshConn is what has been counted of one connection. Its last count may be
+// for a line that sshd logs beside the password's own.
+type sshConn struct {
+	port        string
+	unknown     bool
+	counted     bool
+	pendingName bool
+	pendingKey  bool
+}
+
+// sshKeys is what one address offered. conns are the connections that sent keys
+// and no password, and counted is what the address was charged for keys.
+type sshKeys struct {
+	seen           map[string]bool
+	conns, counted int
+}
+
+// agentKeys is sshd's default MaxAuthTries. One connection can offer no more
+// keys than that, and an SSH agent offers the same ones every time.
+const agentKeys = 6
+
+// sshAttempts counts attempts. Every password sent is one, and so is a refused
+// key without a fingerprint. An unknown user name counts only when its
+// connection sent nothing else. Refused keys count once a connection, until an
+// address has offered more than agentKeys different ones; then each is one.
+type sshAttempts struct {
+	conns  map[string]*sshConn
+	keys   map[string]*sshKeys
+	opened map[string]sshFailure // the last "Invalid user" line of each process
+}
+
+// add reads a message logged n times. It returns the address a failed login
+// came from and how many attempts to add. tag is the program name and process
+// ID, and sshd runs one process per connection.
+func (s *sshAttempts) add(tag, msg string, n int) (ip string, added int, ok bool) {
+	f, ok := failedLogin(msg, s.opened[tag])
+	if !ok {
+		return "", 0, false
+	}
+	if f.opening {
+		s.opened[tag] = f
+	}
+	id := tag + " " + f.ip
+	c := s.conns[id]
+	if c == nil || f.opening || c.unknown != f.unknown || (c.port != "" && f.port != "" && c.port != f.port) {
+		c = &sshConn{unknown: f.unknown}
+		s.conns[id] = c
+	}
+	if f.port != "" {
+		c.port = f.port
+	}
+	k := s.keys[f.ip]
+	if k == nil {
+		k = &sshKeys{seen: map[string]bool{}}
+		s.keys[f.ip] = k
+	}
+	switch {
+	case f.key != "":
+		k.seen[f.key] = true
+		if !c.counted {
+			k.conns++
+			c.pendingKey = true
+		}
+	case f.opening:
+		added, c.pendingName = n, true
+	default:
+		added = n
+		if c.pendingName {
+			added--
+		}
+		if c.pendingKey {
+			k.conns--
+		}
+		c.pendingName, c.pendingKey = false, false
+	}
+	c.counted = true
+	want := k.conns
+	if len(k.seen) > agentKeys {
+		want = max(want, len(k.seen))
+	}
+	added += want - k.counted
+	k.counted = want
+	return f.ip, added, true
+}
+
+// sshMessage returns what sshd logged on a line, under which program name and
+// process ID, and how many times. rsyslog folds identical messages into
+// "message repeated 2 times: [ ... ]", which does not count the first one.
+func sshMessage(line string) (tag, msg string, n int, ok bool) {
 	// The program name must end the text before the first ": ", so that text
 	// another program logged is not read as sshd's.
 	head, msg, ok := strings.Cut(line, ": ")
 	if !ok {
-		return "", 0, false
+		return "", "", 0, false
 	}
-	tag := head[strings.LastIndexByte(head, ' ')+1:]
-	tag, _, _ = strings.Cut(tag, "[")
-	if tag != "sshd" && !strings.HasPrefix(tag, "sshd-") {
-		return "", 0, false
+	tag = head[strings.LastIndexByte(head, ' ')+1:]
+	name, _, _ := strings.Cut(tag, "[")
+	if name != "sshd" && !strings.HasPrefix(name, "sshd-") {
+		return "", "", 0, false
 	}
 	if strings.HasPrefix(msg, "message repeated ") {
 		if r := sshRepeat.FindStringSubmatch(msg); r != nil {
 			if n, err := strconv.Atoi(r[1]); err == nil && n > 0 && n < 1<<20 {
-				return r[2], n, true
+				return tag, r[2], n, true
 			}
 		}
 	}
-	return msg, 1, true
+	return tag, msg, 1, true
 }
 
 // logTime reads the timestamp at the start of a syslog or journal line:
@@ -469,7 +593,7 @@ func (an *analysis) sshLinesIn(name string) []located {
 	var out []located
 	for _, a := range src {
 		for i, l := range lines(an.b.text(a)) {
-			if _, _, ok := sshMessage(l); !ok {
+			if _, _, _, ok := sshMessage(l); !ok {
 				continue
 			}
 			t := logTime(l, an.now, an.loc)
@@ -506,28 +630,29 @@ func (an *analysis) ssh() {
 		ev          []Evidence
 	}
 	failed := map[string]*source{}
+	attempts := sshAttempts{conns: map[string]*sshConn{}, keys: map[string]*sshKeys{}, opened: map[string]sshFailure{}}
 	total := 0
 	afterGuessing := 0
 	var firstFail, lastFail time.Time
 	keys := an.authorizedFingerprints()
 
 	for _, l := range an.sshLines() {
-		msg, times, _ := sshMessage(l.text)
-		if ip, ok := failedFrom(msg); ok {
+		tag, msg, times, _ := sshMessage(l.text)
+		if ip, n, ok := attempts.add(tag, msg, times); ok {
 			s := failed[ip]
 			if s == nil {
 				s = &source{first: l.t}
 				failed[ip] = s
 				an.event(l.t, "ssh", "first failed login from "+ip, l.art.Path)
 			}
-			s.fails += times
+			s.fails += n
 			s.last = l.t
-			total += times
+			total += n
 			if firstFail.IsZero() {
 				firstFail = l.t
 			}
 			lastFail = l.t
-			if len(s.ev) < 3 {
+			if n > 0 && len(s.ev) < 3 {
 				s.ev = append(s.ev, Evidence{Artifact: l.art.Path, Line: l.line, Text: l.text})
 			}
 			continue

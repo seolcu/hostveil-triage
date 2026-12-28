@@ -168,7 +168,8 @@ def diff_bundles():
     for ch in changes:
         v = ch.get("verdict", "attempt")
         counts[v] = counts.get(v, 0) + 1
-    return {"exit": r.returncode, "total": len(changes), "counts": counts, "changes": changes}
+    return {"exit": r.returncode, "total": len(changes), "counts": counts, "changes": changes,
+            "gaps": data.get("gaps") or []}
 
 
 # --- experiment 2 --------------------------------------------------------
