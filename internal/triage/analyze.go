@@ -720,14 +720,34 @@ func (an *analysis) fail2ban() {
 
 // --- web -----------------------------------------------------------------
 
-// The client picks the user name, so it may hold spaces and brackets. A quote
-// in it is logged escaped, so the first time followed by a bare quote is real.
 var (
-	accessLine = regexp.MustCompile(`^(?:\S+:\d+ )?([^\s-]\S*) \S+ .*? \[(\d{2}/\w{3}/\d{4}:\d{2}:\d{2}:\d{2} [+-]\d{4})\] "(\S+) (\S+)[^"]*" (\d{3}) `)
-	probePath  = regexp.MustCompile(`(?i)(/\.env|/\.git/|/\.htpasswd|/\.aws/|phpmyadmin|/wp-login\.php|/wp-admin|/xmlrpc\.php|/cgi-bin/|\.\./|%2e%2e|/etc/passwd|/actuator|/server-status|/vendor/phpunit)`)
-	uploadExec = regexp.MustCompile(`(?i)/(?:uploads?|files|tmp|temp|cache|images?|media|storage|attachments?)/[^?]*\.(?:php\d?|phtml|phar|jsp|aspx?|cgi)(?:[?/]|$)`)
-	exportPath = regexp.MustCompile(`(?i)/(?:export|download|backup|dump)(?:/|\b)`)
+	accessLine = regexp.MustCompile(`^(?:\S+:\d+ )?(\S+) \S+ \S+ \[([^\]]+)\] "(\S+) (\S+)[^"]*" (\d{3}) `)
+	// The client picks the user name, so it may hold spaces and brackets. A
+	// quote in it is logged escaped, so only a real time comes before a bare one.
+	spacedUserLine = regexp.MustCompile(`^(?:\S+:\d+ )?(\S+) - .*? \[(\d{2}/\w{3}/\d{4}:\d{2}:\d{2}:\d{2}(?:[.,]\d+)? [+-]\d{4})\] "(\S+) (\S+)[^"]*" (\d{3}) `)
+	probePath      = regexp.MustCompile(`(?i)(/\.env|/\.git/|/\.htpasswd|/\.aws/|phpmyadmin|/wp-login\.php|/wp-admin|/xmlrpc\.php|/cgi-bin/|\.\./|%2e%2e|/etc/passwd|/actuator|/server-status|/vendor/phpunit)`)
+	uploadExec     = regexp.MustCompile(`(?i)/(?:uploads?|files|tmp|temp|cache|images?|media|storage|attachments?)/[^?]*\.(?:php\d?|phtml|phar|jsp|aspx?|cgi)(?:[?/]|$)`)
+	exportPath     = regexp.MustCompile(`(?i)/(?:export|download|backup|dump)(?:/|\b)`)
 )
+
+// matchAccessLine splits a combined log line. spacedUserLine reads only what
+// accessLine cannot, or took for a virtual host: a bare IPv6 client's address.
+func matchAccessLine(l string) []string {
+	if !strings.Contains(l, `] "`) {
+		return nil
+	}
+	m := accessLine.FindStringSubmatch(l)
+	if m != nil {
+		first, rest, _ := strings.Cut(l, " ")
+		if m[1] != "-" || net.ParseIP(first) == nil || strings.HasPrefix(rest, "- - ") {
+			return m
+		}
+	}
+	if s := spacedUserLine.FindStringSubmatch(l); s != nil {
+		return s
+	}
+	return m
+}
 
 type hit struct {
 	ip, method, path string
@@ -749,7 +769,7 @@ func (an *analysis) webHits() []hit {
 				out = append(out, jh)
 				continue
 			}
-			m := accessLine.FindStringSubmatch(l)
+			m := matchAccessLine(l)
 			if m == nil {
 				continue
 			}

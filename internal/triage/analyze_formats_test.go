@@ -245,3 +245,38 @@ func TestAQuoteInTheUserAgentDoesNotHideTheRequestSize(t *testing.T) {
 		t.Errorf("the large request was not reported: %+v", res.Indicators)
 	}
 }
+
+// Lines that were always read keep their address. A first field of
+// X-Forwarded-For is "-" for a request sent straight to the server.
+func TestAccessLinesKeepTheirAddress(t *testing.T) {
+	const req = ` "GET /uploads/s.php HTTP/1.1" 200 3 "-" "curl"`
+	const at = ` [20/Oct/2026:10:00:00 +0000]`
+	for line, ip := range map[string]string{
+		`- - -` + at + req:                                         "-",
+		`ex.com:443 - - -` + at + req:                              "-",
+		`-host.example - -` + at + req:                             "-host.example",
+		`- - a b` + at + req:                                       "-",
+		`203.0.113.9 - - [20/Oct/2026:10:00:00.239 +0000]` + req:   "203.0.113.9",
+		`203.0.113.9 - a b [20/Oct/2026:10:00:00,239 +0000]` + req: "203.0.113.9",
+		`::1 - a [b [20/Oct/2026:8:00:00 +0000]` + req:             "-",
+		// Formats that are not read, so that no wrong address is taken.
+		`ex.com 203.0.113.9 - -` + at + req:        "",
+		`203.0.113.9, 198.51.100.2 - -` + at + req: "",
+	} {
+		res := analyzeFiles(t, []Artifact{{Name: "web-log", Path: "a/access.log", Source: "/var/log/nginx/access.log"}},
+			map[string]string{"a/access.log": line + "\n"})
+		got := ""
+		if len(res.Timeline) == 1 {
+			_, got, _ = strings.Cut(res.Timeline[0].What, " from ")
+		}
+		if got != ip {
+			t.Errorf("%s: address %q, want %q", line, got, ip)
+		}
+	}
+}
+
+func TestAUserAgentEndingInABackslashKeepsTheRequestSize(t *testing.T) {
+	if n := parseTrailingReqSize(`"POST / HTTP/1.1" 200 2 "-" "ua\" 70000`); n != 70000 {
+		t.Errorf("request size %d, want 70000", n)
+	}
+}
