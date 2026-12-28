@@ -100,3 +100,84 @@ func TestGuessingIsStillCounted(t *testing.T) {
 		}
 	}
 }
+
+// refusedKeys is the log of connections that offer keys, numbered from first on
+// in each connection's row.
+func refusedKeys(suffix string, conns ...[]int) []string {
+	var out []string
+	for i, keys := range conns {
+		for _, k := range keys {
+			fp := ""
+			if suffix != "" {
+				fp = fmt.Sprintf(suffix, k)
+			}
+			out = append(out, fmt.Sprintf("sshd[%d]: Failed publickey for root from 198.51.100.4 port %d ssh2%s", 100+i, 4000+i, fp))
+		}
+	}
+	return out
+}
+
+func TestRefusedKeysCountByHowManyDiffer(t *testing.T) {
+	const fp = ": ED25519 SHA256:key%d"
+	agent := []int{1, 2, 3, 4, 5, 6}
+	many := make([]int, 500)
+	for i := range many {
+		many[i] = i
+	}
+	for name, tc := range map[string]struct {
+		msgs []string
+		want int // attempts before the login; below 5 it is no compromise
+	}{
+		"an agent, four connections":        {refusedKeys(fp, agent, agent, agent, agent), 4},
+		"24 keys over four connections":     {refusedKeys(fp, agent, []int{7, 8, 9, 10, 11, 12}, []int{13, 14, 15, 16, 17, 18}, []int{19, 20, 21, 22, 23, 24}), 24},
+		"seven keys over two connections":   {refusedKeys(fp, agent, []int{1, 2, 7}), 7},
+		"500 keys in one connection":        {refusedKeys(fp, many), 500},
+		"no fingerprint in the log":         {refusedKeys("", agent), 6},
+		"MD5 fingerprints of older sshd":    {refusedKeys(": RSA 00:%02d", agent), 1},
+		"certificates and their ID and CA":  {refusedKeys(": RSA-CERT SHA256:%d ID me (serial 1) CA RSA SHA256:ca", agent), 1},
+		"one key, more connections than it": {refusedKeys(fp, []int{1}, []int{1}, []int{1}, []int{1}, []int{1}), 5},
+	} {
+		res := sshResult(t, sshdLog(append(tc.msgs, "sshd[900]: Accepted publickey for root from 198.51.100.4 port 5000 ssh2: RSA SHA256:x")...))
+		if in := findIndicator(res, "login.guessing"); in == nil || in.Count != tc.want {
+			t.Errorf("%s: want %d attempts, got %+v", name, tc.want, in)
+		}
+		if in := findIndicator(res, "login.after-guessing"); (in != nil) != (tc.want >= 5) {
+			t.Errorf("%s: after-guessing = %+v", name, in)
+		}
+	}
+}
+
+// Without a process ID and port, only the user name tells the connection of an
+// unknown user from the next one.
+func TestAnUnknownUserDoesNotAbsorbAnotherLogin(t *testing.T) {
+	var msgs []string
+	for i := range 3 {
+		msgs = append(msgs, "sshd: Invalid user x from 198.51.100.4",
+			fmt.Sprintf("sshd: Failed password for root from 198.51.100.4 port %d ssh2", 4000+i))
+	}
+	res := sshResult(t, sshdLog(append(msgs, "sshd: Accepted password for root from 198.51.100.4 port 5000 ssh2")...))
+	if in := findIndicator(res, "login.after-guessing"); in == nil || in.Count != 6 {
+		t.Errorf("want 6 attempts, got %+v", in)
+	}
+}
+
+// The client writes the ID in its certificate and the name of an unknown user.
+func TestAClientCannotForgeTheAddressOfAFailure(t *testing.T) {
+	const id = "ssh2: RSA-CERT SHA256:%d ID x from 192.0.2.1 port 9 ssh2 from 192.0.2.1 (serial 1) CA RSA SHA256:ca"
+	for name, line := range map[string]string{
+		"certificate ID": "sshd[%[1]d]: Failed publickey for root from 198.51.100.4 port %[1]d " + strings.Replace(id, "%d", "%[1]d", 1),
+		"certificate ID, unknown user": "sshd[%[1]d]: Invalid user x from 198.51.100.4 port %[1]d\n" +
+			"Oct 20 10:00:00 host sshd[%[1]d]: Failed publickey for invalid user x from 198.51.100.4 port %[1]d " + strings.Replace(id, "%d", "%[1]d", 1),
+		"user name": "sshd[%[1]d]: Invalid user x from 192.0.2.1 port 9 ssh2: RSA SHA256:a from 198.51.100.4 port %[1]d\n" +
+			"Oct 20 10:00:00 host sshd[%[1]d]: Failed publickey for invalid user x from 192.0.2.1 port 9 ssh2: RSA SHA256:a from 198.51.100.4 port %[1]d ssh2: RSA SHA256:b",
+	} {
+		var msgs []string
+		for i := range 5 {
+			msgs = append(msgs, fmt.Sprintf(line, 4000+i))
+		}
+		res := sshResult(t, sshdLog(append(msgs, "sshd[900]: Accepted password for root from 198.51.100.4 port 5000 ssh2")...))
+		if in := findIndicator(res, "login.after-guessing"); in == nil || in.Count != 5 {
+			t.Errorf("%s: want 5 attempts from the real address, got %+v", name, in)
+		}
+	}
+}

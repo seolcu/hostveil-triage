@@ -52,7 +52,7 @@ Each item in `report.md` names the artifact and line it is based on. The report 
 | `hostveil triage seal DIR` | Signs or timestamps a bundle that was copied to another machine, so the private key never has to be on the host under examination. |
 | `hostveil triage export DIR` | Writes a CASE/UCO JSON-LD document. |
 
-`diff` exits with 0 when it compared everything and found no sign of compromise, 3 when a change is one, and 4 when none is but some evidence could not be compared. With `--json`, `gaps` names that evidence, the bundle that lacks it and the reason. Two bundles collected without root usually give 4, because many files could not be read.
+`diff` exits with 0 when it compared everything and found no sign of compromise, 3 when a change is one, and 4 when none is but some evidence could not be compared. With `--json`, `gaps` names that evidence, the bundle that lacks it and the reason. When the baseline has no listing to compare with, only what is a sign of compromise by itself is reported as a change, such as a setuid program no package owns. The rest is under `uncompared` in the gap. Two bundles collected without root usually give 4, because many files could not be read.
 
 Collection ends by printing the SHA-256 of `manifest.json`. Write it down somewhere the host cannot reach. An intruder with root could change both the evidence and the manifest, and that hash is how you would notice.
 

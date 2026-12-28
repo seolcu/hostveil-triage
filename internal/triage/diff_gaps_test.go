@@ -18,7 +18,7 @@ func completeEvidence() map[string]diffArt {
 		"suid":       {Artifact{Kind: "walk"}, walkHeader + "/usr/bin/sudo\t-rwsr-xr-x\t0\t1\tx\tx\n"},
 		"ss":         {Artifact{Kind: "command"}, "tcp LISTEN 0 128 0.0.0.0:22 0.0.0.0:*\n"},
 		"lsmod":      {Artifact{Kind: "command"}, "Module Size Used by\next4 1 1\n"},
-		"pkg-verify": {Artifact{Kind: "command", Error: "exit status 1"}, "??5??????   /usr/bin/ls\n"},
+		"pkg-verify": {Artifact{Kind: "command", Error: "exit status 1"}, "??5?????? c /etc/ssh/sshd_config\n"},
 		"sudoers":    {Artifact{Kind: "file", Source: "/etc/sudoers"}, "root ALL=(ALL) ALL\n"},
 	}
 }
@@ -114,5 +114,89 @@ func TestDiffDoesNotReportUnreadKeysAsRemoved(t *testing.T) {
 	d := mustDiff(t, base, curr)
 	if len(d.Changes) != 0 || len(d.Gaps) != 1 || d.Gaps[0].Category != "ssh-key" {
 		t.Errorf("changes = %+v, gaps = %+v", d.Changes, d.Gaps)
+	}
+}
+
+func changeOf(d *DiffResult, subject string) *DiffChange {
+	for i := range d.Changes {
+		if d.Changes[i].Subject == subject {
+			return &d.Changes[i]
+		}
+	}
+	return nil
+}
+
+// A walk records an error for every mount it does not enter, so an empty listing
+// with an error can still be the whole answer.
+func TestDiffReportsANewSetuidProgramWhenTheBaselineListingHadNone(t *testing.T) {
+	base := diffBundle(t, map[string]diffArt{"suid": {Artifact{Kind: "walk", Error: "/srv/data: another filesystem, not walked"}, walkHeader}})
+	curr := diffBundle(t, map[string]diffArt{"suid": {Artifact{Kind: "walk", Error: "/srv/data: another filesystem, not walked"}, walkHeader + "/usr/bin/rsh\t-rwsr-xr-x\t0\t1\tx\tx\n"}})
+	d := mustDiff(t, base, curr)
+	ch := changeOf(d, "/usr/bin/rsh")
+	if ch == nil || ch.Verdict != Compromise || !strings.Contains(ch.Detail, "The baseline is incomplete") {
+		t.Errorf("changes = %+v", d.Changes)
+	}
+	if len(d.Gaps) != 2 {
+		t.Errorf("gaps = %+v", d.Gaps)
+	}
+}
+
+func TestDiffReportsWhatIsACompromiseWithoutABaseline(t *testing.T) {
+	failed := func(kind string) diffArt { return diffArt{Artifact{Kind: kind, Error: "timed out"}, ""} }
+	base := diffBundle(t, map[string]diffArt{
+		"passwd": failed("file"), "preload": failed("file"), "suid": failed("walk"),
+		"ss": failed("command"), "pkg-verify": failed("command"),
+	})
+	curr := diffBundle(t, map[string]diffArt{
+		"passwd":     {Artifact{Kind: "file"}, "root:x:0:0::/root:/bin/sh\nbob:x:1000:1000::/home/bob:/bin/sh\ntoor:x:0:0::/root:/bin/sh\n"},
+		"preload":    {Artifact{Kind: "file"}, "/tmp/x.so\n"},
+		"pkg-verify": {Artifact{Kind: "command", Error: "exit status 1"}, "??5??????   /usr/sbin/sshd\n"},
+		"suid":       {Artifact{Kind: "walk"}, walkHeader + "/usr/bin/sudo\tx\n/usr/bin/rsh\tx\n/usr/bin/unknown\tx\n/tmp/sh\tx\n"},
+		"pkg-owner":  {Artifact{Kind: "command"}, "/usr/bin/sudo\tsudo\n/usr/bin/rsh\t-\n"},
+	})
+	d := mustDiff(t, base, curr)
+	want := []string{"toor", "/etc/ld.so.preload", "/usr/sbin/sshd", "/usr/bin/rsh", "/tmp/sh"}
+	for _, s := range want {
+		if ch := changeOf(d, s); ch == nil || ch.Verdict != Compromise {
+			t.Errorf("%s is not reported as a compromise: %+v", s, d.Changes)
+		}
+	}
+	if len(d.Changes) != len(want) {
+		t.Errorf("changes = %+v, want only %v", d.Changes, want)
+	}
+	r := DiffReport(d)
+	for _, s := range []string{"root", "bob", "/usr/bin/sudo", "/usr/bin/unknown", "tcp 0.0.0.0:22"} {
+		if !strings.Contains(r, "in the current bundle: `"+s+"`") {
+			t.Errorf("the report does not list %s as uncompared:\n%s", s, r)
+		}
+	}
+}
+
+func TestDiffSaysWhenTheContainerListingIsGone(t *testing.T) {
+	with := diffBundle(t, map[string]diffArt{"container-ps": {Artifact{Kind: "command"}, "id\tweb\tnginx\tUp\t\n"}})
+	without := diffBundle(t, nil)
+	if d := mustDiff(t, with, without); len(d.Gaps) != 1 || d.Gaps[0].Category != "container" || d.Gaps[0].Bundle != "current" {
+		t.Errorf("gaps = %+v", d.Gaps)
+	}
+	if d := mustDiff(t, without, without); len(d.Gaps) != 0 {
+		t.Errorf("a host without containers has gaps: %+v", d.Gaps)
+	}
+	if d := mustDiff(t, without, with); len(d.Gaps) != 0 || changeOf(d, "web") == nil {
+		t.Errorf("changes = %+v, gaps = %+v", d.Changes, d.Gaps)
+	}
+}
+
+// Keys the baseline could not read are shown, and a file under a directory it
+// could not read is marked as uncertain.
+func TestDiffMarksKeysAnIncompleteBaselineCannotSettle(t *testing.T) {
+	const src = "/home/a/.ssh/authorized_keys"
+	curr := diffBundle(t, map[string]diffArt{"authorized_keys": {Artifact{Kind: "file", Source: src}, "ssh-ed25519 AAAA a\n"}})
+	d := mustDiff(t, diffBundle(t, map[string]diffArt{"authorized_keys": {Artifact{Kind: "file", Source: src, Error: "input/output error"}, ""}}), curr)
+	if len(d.Changes) != 0 || !strings.Contains(DiffReport(d), "in the current bundle: `ssh-ed25519 AAAA a`") {
+		t.Errorf("changes = %+v, gaps = %+v", d.Changes, d.Gaps)
+	}
+	d = mustDiff(t, diffBundle(t, map[string]diffArt{"authorized_keys": {Artifact{Kind: "file", Source: src + " /root/.ssh/authorized_keys", Error: "/home/a/.ssh: permission denied"}, ""}}), curr)
+	if ch := changeOf(d, src); ch == nil || !strings.Contains(ch.Detail, "The baseline is incomplete") {
+		t.Errorf("changes = %+v", d.Changes)
 	}
 }

@@ -687,6 +687,10 @@ type fileStat struct {
 	mtime, ctime time.Time
 }
 
+// walkInterrupted starts the error of a walk that was cancelled. diff matches
+// it, also in older bundles.
+const walkInterrupted = "interrupted"
+
 const walkHeader = "path\tmode\tuid\tsize\tmtime\tctime\n"
 
 // field keeps a name chosen by another account from ending its row early, which
@@ -774,7 +778,7 @@ func (c *collector) walk(ctx context.Context, phase int, name string, roots []st
 		}
 	}
 	if ctx.Err() != nil {
-		missed = append([]string{"interrupted; the listing is incomplete"}, missed...)
+		missed = append([]string{walkInterrupted + "; the listing is incomplete"}, missed...)
 	}
 	a.Error = summarize(missed)
 	c.record(a, []byte(b.String()))
