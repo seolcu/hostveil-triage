@@ -305,3 +305,92 @@ func TestABracketInTheUserNameDoesNotHideARequest(t *testing.T) {
 		}
 	}
 }
+
+// webResult analyses one access log.
+func webResult(t *testing.T, log string) *Result {
+	t.Helper()
+	return analyzeFiles(t, []Artifact{{Name: "web-log", Path: "a/access.log", Source: "/var/log/apache2/access.log"}},
+		map[string]string{"a/access.log": log})
+}
+
+// requestAddress is the address the uploaded script was requested from, or ""
+// if the request was not read.
+func requestAddress(res *Result) string {
+	for _, e := range res.Timeline {
+		if _, ip, ok := strings.Cut(e.What, " from "); ok && strings.HasPrefix(e.What, "script in an upload") {
+			return ip
+		}
+	}
+	return ""
+}
+
+const plainAccessLine = `198.51.100.7 - - [20/Oct/2026:09:00:00 +0000] "GET / HTTP/1.1" 200 3 "-" "curl"` + "\n"
+
+// A virtual host in front of an address of "-" is not a client that downloaded
+// what all visitors did. The missing address is reported as a gap.
+func TestAVirtualHostIsNotReadAsAClientAddress(t *testing.T) {
+	const at = ` [20/Oct/2026:10:00:00 +0000] `
+	for _, user := range []string{"-", "alice", "a b"} {
+		start := "ex.com - - " + user + at
+		log := strings.Repeat(start+`"GET /export/1 HTTP/1.1" 200 3 "-" "curl"`+"\n", 25) +
+			strings.Repeat(start+`"GET /x HTTP/1.1" 404 3 "-" "curl"`+"\n", 25) +
+			start + `"GET /uploads/s.php HTTP/1.1" 200 3 "-" "curl"` + "\n"
+		res := webResult(t, log)
+		for _, id := range []string{"web.bulk-export", "web.scanning"} {
+			if in := findIndicator(res, id); in != nil {
+				t.Errorf("user %q: %s = %+v", user, id, in)
+			}
+		}
+		if ip := requestAddress(res); ip != "-" {
+			t.Errorf("user %q: address %q, want -", user, ip)
+		}
+		if !strings.Contains(Report(res, &Manifest{}), "51 requests") {
+			t.Errorf("user %q: the missing addresses are not reported: %+v", user, res.Gaps)
+		}
+		// Where other lines start with the client, so does this one, and the
+		// client cannot leave the count by choosing such a user name.
+		res = webResult(t, plainAccessLine+log)
+		if in := findIndicator(res, "web.bulk-export"); in == nil || !strings.Contains(in.Detail, "ex.com made 25") {
+			t.Errorf("user %q: a client logged by name was not counted: %+v", user, in)
+		}
+	}
+	if res := webResult(t, strings.Repeat(`203.0.113.9 - - -`+at+`"GET /export/1 HTTP/1.1" 200 3 "-" "curl"`+"\n", 25)); findIndicator(res, "web.bulk-export") == nil {
+		t.Error("an address was read as a virtual host")
+	}
+}
+
+// With IdentityCheck on, the second field holds what the client's own host
+// answered, so both it and the user name are chosen by the client.
+func TestAUserNameWithASpaceIsReadBesideAnIdent(t *testing.T) {
+	const rest = ` [20/Oct/2026:10:00:00 +0000] "GET /uploads/s.php HTTP/1.1" 200 3 "-" "curl"` + "\n"
+	for start, want := range map[string]string{
+		`203.0.113.9 bob a b`:                                "203.0.113.9",
+		`203.0.113.9 bob a [b c`:                             "203.0.113.9",
+		`ex.com:443 203.0.113.9 bob a b`:                     "203.0.113.9",
+		`2001:db8::a bob a b`:                                "2001:db8::a",
+		`2001:db8::9 bob a b`:                                "2001:db8::9",
+		`2001:db8::9 bob a [b`:                               "2001:db8::9",
+		`203.0.113.9 bob x [01/Jan/2000:00:00:00 +0000] \"y`: "203.0.113.9",
+		// The first address may be a proxy's.
+		`203.0.113.9 192.0.2.1 a b`:          "-",
+		`203.0.113.9 bob - b`:                "-",
+		`10.0.0.1 203.0.113.9 - -`:           "-",
+		`10.0.0.1 203.0.113.9, 10.0.0.2 - -`: "-",
+		// Read as before, or still not read.
+		`::1:443 203.0.113.9 - a`:       "203.0.113.9",
+		`ex.com 203.0.113.9 - -`:        "",
+		`203.0.113.9, 198.51.100.2 - -`: "",
+	} {
+		res := webResult(t, start+rest)
+		if ip := requestAddress(res); ip != want {
+			t.Errorf("%s: address %q, want %q", start, ip, want)
+		}
+		if gap := strings.Contains(Report(res, &Manifest{}), "not counted by address"); gap != (want == "-") {
+			t.Errorf("%s: gaps = %+v", start, res.Gaps)
+		}
+	}
+	log := strings.Repeat(`10.0.0.1 203.0.113.9 - - [20/Oct/2026:10:00:00 +0000] "GET /export/1 HTTP/1.1" 200 3 "-" "curl"`+"\n", 25)
+	if in := findIndicator(webResult(t, log), "web.bulk-export"); in != nil {
+		t.Errorf("a proxy was reported as the client: %+v", in)
+	}
+}

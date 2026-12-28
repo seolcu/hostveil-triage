@@ -3,6 +3,7 @@ package triage
 import (
 	"fmt"
 	"path"
+	"slices"
 	"sort"
 	"strings"
 	"time"
@@ -115,7 +116,7 @@ func Diff(baselineDir, currentDir string) (*DiffResult, error) {
 			}
 			sort.Strings(b[0].Uncompared)
 		} else if l.name == "suid" && len(b) > 0 {
-			older := olderSetuid(base, curr, b[0].Reason)
+			older := olderSetuid(base, curr, b[0])
 			for _, ch := range found.Changes {
 				if older(ch.Subject) {
 					b[0].Uncompared = append(b[0].Uncompared, ch.Subject)
@@ -183,38 +184,81 @@ func compromiseByItself(ch DiffChange, owners map[string]string) bool {
 }
 
 // olderSetuid returns a test for programs that were already setuid when a
-// partial baseline missed them. A package owns such a program, and its ctime,
-// which chmod updates, is older than the baseline. Ownership alone would also
-// excuse a packaged program an intruder made setuid.
-func olderSetuid(base, curr *bundle, reason string) func(string) bool {
-	owners, changed, rows := packageOwnerMap(curr), map[string]bool{}, parseSetuid(curr)
-	if _, text, ok := curr.one("pkg-verify"); ok {
-		for _, l := range lines(text) {
-			if m := dpkgVerifyLine.FindStringSubmatch(l); m != nil && strings.ContainsAny(m[1], "5M") {
-				changed[m[3]] = true
-			}
-		}
+// partial baseline missed them. A package owns such a program and was checked
+// against it, and its ctime, which chmod updates, is older than the baseline.
+// Ownership alone would also excuse one an intruder made setuid.
+func olderSetuid(base, curr *bundle, gap DiffGap) func(string) bool {
+	modified, verified := verifyResults(curr)
+	if !verified {
+		return func(string) bool { return false }
 	}
+	owners, rows := packageOwnerMap(curr), parseSetuid(curr)
 	started := base.m.StartedUTC.Truncate(time.Second) // a listing has whole seconds
 	return func(p string) bool {
 		owner, ctime := owners[p], rows[p]
-		return owner != "" && owner != "-" && !changed[p] &&
-			!ctime.IsZero() && ctime.Before(started) && walkMissed(reason, p)
+		return owner != "" && owner != "-" && !modified[p] &&
+			!ctime.IsZero() && ctime.Before(started) && walkMissed(gap, p)
 	}
+}
+
+// verifyResults returns the files whose content or mode is not the package's,
+// or whose content could not be read ("?" in the third column). ok is false
+// when the check did not finish; dpkg exits with 2 when it gives up part way.
+func verifyResults(b *bundle) (modified map[string]bool, ok bool) {
+	gaps, found := b.gapsIn("", "pkg-verify", "")
+	a, text, _ := b.one("pkg-verify")
+	if !found || len(gaps) > 0 ||
+		(len(a.Argv) > 0 && a.Argv[0] == "dpkg" && strings.HasPrefix(a.Error, "exit status 2")) {
+		return nil, false
+	}
+	modified = map[string]bool{}
+	for _, l := range lines(text) {
+		if m := dpkgVerifyLine.FindStringSubmatch(l); m != nil && (strings.ContainsAny(m[1], "5M") || m[1][2] == '?') {
+			modified[m[3]] = true
+		}
+	}
+	return modified, true
 }
 
 // walkMissed reports whether the error of a walk says it may not have reached
 // p: it stopped early, or it names p or a directory above it.
-func walkMissed(reason, p string) bool {
-	if strings.HasPrefix(reason, walkInterrupted) || strings.HasPrefix(reason, walkStopped) {
+func walkMissed(gap DiffGap, p string) bool {
+	if strings.HasPrefix(gap.Reason, walkInterrupted) || strings.HasPrefix(gap.Reason, walkStopped) {
 		return true
 	}
-	for ; p != "/" && p != "."; p = path.Dir(p) {
-		if strings.Contains("; "+reason, "; "+p+": ") {
-			return true
+	for _, e := range walkErrors(gap.Reason, strings.Fields(gap.Source)) {
+		for d := p; d != "/" && d != "."; d = path.Dir(d) {
+			if strings.HasPrefix(e, d+": ") {
+				return true
+			}
 		}
 	}
 	return false
+}
+
+// walkErrors splits a walk's error into its "path: reason" entries. A name can
+// hold "; /usr/bin: ", so a new entry starts only after a whole one, and in the
+// order the roots were walked: a name under /tmp cannot pass for an entry
+// about /usr.
+func walkErrors(reason string, roots []string) (out []string) {
+	root := func(e string) int {
+		return slices.IndexFunc(roots, func(r string) bool {
+			return strings.HasPrefix(e, r+"/") || strings.HasPrefix(e, r+": ")
+		})
+	}
+	for i, part := range strings.Split(reason, "; /") {
+		if i == 0 {
+			out = append(out, part)
+			continue
+		}
+		last := &out[len(out)-1]
+		if strings.Contains(*last, ": ") && root("/"+part) >= root(*last) {
+			out = append(out, "/"+part)
+		} else {
+			*last += "; /" + part
+		}
+	}
+	return out
 }
 
 // packageOwnerMap reads the owners by path as parseSetuid returns it.
