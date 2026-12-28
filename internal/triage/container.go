@@ -18,6 +18,9 @@ const (
 	maxContainers = 30
 	// maxContainerLogBytes bounds the log bytes kept per container.
 	maxContainerLogBytes = 4 << 20
+	// containersCapped starts the error of a container-ps artifact that lists
+	// more than maxContainers. diff matches it, also in older bundles.
+	containersCapped = "only the first "
 )
 
 // containerInfo is the subset of running-container state written to
@@ -117,7 +120,7 @@ func (c *collector) collectContainersVolatile(ctx context.Context, runtime strin
 		return containers[i].Name < containers[j].Name
 	})
 	if len(containers) > maxContainers {
-		a.Error = fmt.Sprintf("only the first %d of %d running containers were examined", maxContainers, len(containers))
+		a.Error = fmt.Sprintf(containersCapped+"%d of %d running containers were examined", maxContainers, len(containers))
 		containers = containers[:maxContainers]
 	}
 	c.record(a, out)
