@@ -722,10 +722,46 @@ func (an *analysis) fail2ban() {
 
 var (
 	accessLine = regexp.MustCompile(`^(?:\S+:\d+ )?(\S+) \S+ \S+ \[([^\]]+)\] "(\S+) (\S+)[^"]*" (\d{3}) `)
-	probePath  = regexp.MustCompile(`(?i)(/\.env|/\.git/|/\.htpasswd|/\.aws/|phpmyadmin|/wp-login\.php|/wp-admin|/xmlrpc\.php|/cgi-bin/|\.\./|%2e%2e|/etc/passwd|/actuator|/server-status|/vendor/phpunit)`)
-	uploadExec = regexp.MustCompile(`(?i)/(?:uploads?|files|tmp|temp|cache|images?|media|storage|attachments?)/[^?]*\.(?:php\d?|phtml|phar|jsp|aspx?|cgi)(?:[?/]|$)`)
-	exportPath = regexp.MustCompile(`(?i)/(?:export|download|backup|dump)(?:/|\b)`)
+	// The client picks the user name, so it may hold spaces and brackets. A
+	// quote in it is logged escaped, so only a real time comes before a bare one.
+	spacedUserLine = regexp.MustCompile(`^(?:\S+:\d+ )?(\S+) - .*? \[(\d{2}/\w{3}/\d{4}:\d{2}:\d{2}:\d{2}(?:[.,]\d+)? [+-]\d{4})\] "(\S+) (\S+)[^"]*" (\d{3}) `)
+	probePath      = regexp.MustCompile(`(?i)(/\.env|/\.git/|/\.htpasswd|/\.aws/|phpmyadmin|/wp-login\.php|/wp-admin|/xmlrpc\.php|/cgi-bin/|\.\./|%2e%2e|/etc/passwd|/actuator|/server-status|/vendor/phpunit)`)
+	uploadExec     = regexp.MustCompile(`(?i)/(?:uploads?|files|tmp|temp|cache|images?|media|storage|attachments?)/[^?]*\.(?:php\d?|phtml|phar|jsp|aspx?|cgi)(?:[?/]|$)`)
+	exportPath     = regexp.MustCompile(`(?i)/(?:export|download|backup|dump)(?:/|\b)`)
 )
+
+// matchAccessLine splits a combined log line and reads its time; the fields are
+// nil when it cannot. spacedUserLine reads what accessLine cannot: also where
+// that took a "[" in the user name for the time, or an IPv6 client for a host.
+func matchAccessLine(l string) ([]string, time.Time) {
+	if !strings.Contains(l, `] "`) {
+		return nil, time.Time{}
+	}
+	m := accessLine.FindStringSubmatch(l)
+	t, ok := accessTime(m)
+	if ok {
+		first, rest, _ := strings.Cut(l, " ")
+		if m[1] != "-" || net.ParseIP(first) == nil || strings.HasPrefix(rest, "- - ") {
+			return m, t
+		}
+	}
+	s := spacedUserLine.FindStringSubmatch(l)
+	if st, sok := accessTime(s); sok {
+		return s, st
+	}
+	if ok {
+		return m, t
+	}
+	return nil, time.Time{}
+}
+
+func accessTime(m []string) (time.Time, bool) {
+	if m == nil {
+		return time.Time{}, false
+	}
+	t, err := time.Parse("02/Jan/2006:15:04:05 -0700", m[2])
+	return t, err == nil
+}
 
 type hit struct {
 	ip, method, path string
@@ -747,12 +783,8 @@ func (an *analysis) webHits() []hit {
 				out = append(out, jh)
 				continue
 			}
-			m := accessLine.FindStringSubmatch(l)
-			if m == nil {
-				continue
-			}
-			t, err := time.Parse("02/Jan/2006:15:04:05 -0700", m[2])
-			if err != nil || t.Before(an.since) {
+			m, t := matchAccessLine(l)
+			if m == nil || t.Before(an.since) {
 				continue
 			}
 			st, _ := strconv.Atoi(m[5])

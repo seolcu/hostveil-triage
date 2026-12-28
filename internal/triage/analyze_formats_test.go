@@ -210,3 +210,98 @@ func TestLoggingToATemporaryDirectoryIsNotRunningFromIt(t *testing.T) {
 		}
 	}
 }
+
+// The client picks the user name, and nginx logs it, spaces included, even
+// where no authentication is configured.
+func TestAClientCannotHideARequestFromTheAccessLogRules(t *testing.T) {
+	const at = ` [20/Oct/2026:10:00:00 +0000] `
+	for name, line := range map[string]string{
+		"user name with a space":        `203.0.113.9 - a b` + at + `"GET /uploads/s.php HTTP/1.1" 200 2 "-" "curl"`,
+		"user name shaped like a time":  `203.0.113.9 - x [01/Jan/2000:00:00:00 +0000] \x22y` + at + `"GET /uploads/s.php HTTP/1.1" 200 2 "-" "curl"`,
+		"the same after a virtual host": `example.com:443 203.0.113.9 - a b` + at + `"GET /uploads/s.php HTTP/1.1" 200 2 "-" "curl"`,
+		"IPv6 and a user with a space":  `2001:db8::9 - a b` + at + `"GET /uploads/s.php HTTP/1.1" 200 2 "-" "curl"`,
+	} {
+		res := analyzeFiles(t, []Artifact{{Name: "web-log", Path: "a/access.log", Source: "/var/log/apache2/access.log"}},
+			map[string]string{"a/access.log": line + "\n"})
+		in := findIndicator(res, "web.script-in-upload-dir")
+		if in == nil {
+			t.Errorf("%s: the request was not read", name)
+			continue
+		}
+		ip := "203.0.113.9"
+		if strings.HasPrefix(line, "2001:") {
+			ip = "2001:db8::9"
+		}
+		if len(res.Timeline) != 1 || !strings.HasSuffix(res.Timeline[0].What, " from "+ip) {
+			t.Errorf("%s: want the request from %s, got %+v", name, ip, res.Timeline)
+		}
+	}
+}
+
+func TestAQuoteInTheUserAgentDoesNotHideTheRequestSize(t *testing.T) {
+	res := analyzeFiles(t, []Artifact{{Name: "web-log", Path: "a/access.log", Source: "/var/log/apache2/access.log"}},
+		map[string]string{"a/access.log": `203.0.113.9 - - [20/Oct/2026:10:00:00 +0000] "POST /api HTTP/1.1" 200 2 "-" "ua\"q" 70000` + "\n"})
+	if findIndicator(res, "web.large-request") == nil {
+		t.Errorf("the large request was not reported: %+v", res.Indicators)
+	}
+}
+
+// Lines that were always read keep their address. A first field of
+// X-Forwarded-For is "-" for a request sent straight to the server.
+func TestAccessLinesKeepTheirAddress(t *testing.T) {
+	const req = ` "GET /uploads/s.php HTTP/1.1" 200 3 "-" "curl"`
+	const at = ` [20/Oct/2026:10:00:00 +0000]`
+	for line, ip := range map[string]string{
+		`- - -` + at + req:                                         "-",
+		`ex.com:443 - - -` + at + req:                              "-",
+		`-host.example - -` + at + req:                             "-host.example",
+		`- - a b` + at + req:                                       "-",
+		`203.0.113.9 - - [20/Oct/2026:10:00:00.239 +0000]` + req:   "203.0.113.9",
+		`203.0.113.9 - a b [20/Oct/2026:10:00:00,239 +0000]` + req: "203.0.113.9",
+		`::1 - a [b [20/Oct/2026:8:00:00 +0000]` + req:             "-",
+		// Formats that are not read, so that no wrong address is taken.
+		`ex.com 203.0.113.9 - -` + at + req:        "",
+		`203.0.113.9, 198.51.100.2 - -` + at + req: "",
+	} {
+		res := analyzeFiles(t, []Artifact{{Name: "web-log", Path: "a/access.log", Source: "/var/log/nginx/access.log"}},
+			map[string]string{"a/access.log": line + "\n"})
+		got := ""
+		if len(res.Timeline) == 1 {
+			_, got, _ = strings.Cut(res.Timeline[0].What, " from ")
+		}
+		if got != ip {
+			t.Errorf("%s: address %q, want %q", line, got, ip)
+		}
+	}
+}
+
+func TestAUserAgentEndingInABackslashKeepsTheRequestSize(t *testing.T) {
+	if n := parseTrailingReqSize(`"POST / HTTP/1.1" 200 2 "-" "ua\" 70000`); n != 70000 {
+		t.Errorf("request size %d, want 70000", n)
+	}
+}
+
+// A "[" in the user name looks like the start of the time.
+func TestABracketInTheUserNameDoesNotHideARequest(t *testing.T) {
+	const rest = ` [20/Oct/2026:10:00:00 +0000] "GET /uploads/s.php HTTP/1.1" 200 3 "-" "curl"`
+	for start, ip := range map[string]string{
+		`203.0.113.9 - x [b`:                 "203.0.113.9",
+		`203.0.113.9 - a [b c`:               "203.0.113.9",
+		`203.0.113.9 - x [b [c`:              "203.0.113.9",
+		`- - x [b`:                           "-",
+		`ex.com:443 203.0.113.9 - x [b`:      "203.0.113.9",
+		`2001:db8::9 - a [b c`:               "2001:db8::9",
+		`ex.com:443 2001:db8::9 - [b c`:      "2001:db8::9",
+		`203.0.113.9 - x [01/Jan/2000 +0000`: "203.0.113.9",
+	} {
+		res := analyzeFiles(t, []Artifact{{Name: "web-log", Path: "a/access.log", Source: "/var/log/nginx/access.log"}},
+			map[string]string{"a/access.log": start + rest + "\n"})
+		got := ""
+		if len(res.Timeline) == 1 {
+			_, got, _ = strings.Cut(res.Timeline[0].What, " from ")
+		}
+		if got != ip {
+			t.Errorf("%s: address %q, want %q", start, got, ip)
+		}
+	}
+}
