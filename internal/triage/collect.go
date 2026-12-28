@@ -687,9 +687,13 @@ type fileStat struct {
 	mtime, ctime time.Time
 }
 
-// walkInterrupted starts the error of a walk that was cancelled. diff matches
-// it, also in older bundles.
-const walkInterrupted = "interrupted"
+// These start the error of a walk that was cancelled or reached maxWalk. diff
+// matches both. v1.0.0 and v1.0.1 write only walkStopped, because cancelling a
+// collection did not end their walks.
+const (
+	walkInterrupted = "interrupted"
+	walkStopped     = "stopped after "
+)
 
 const walkHeader = "path\tmode\tuid\tsize\tmtime\tctime\n"
 
@@ -773,7 +777,7 @@ func (c *collector) walk(ctx context.Context, phase int, name string, roots []st
 			return nil
 		})
 		if errors.Is(err, errTrunc) {
-			missed = append([]string{fmt.Sprintf("stopped after %d entries; the listing is incomplete", maxWalk)}, missed...)
+			missed = append([]string{fmt.Sprintf(walkStopped+"%d entries; the listing is incomplete", maxWalk)}, missed...)
 			break
 		}
 	}

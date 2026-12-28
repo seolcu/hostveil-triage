@@ -1313,7 +1313,7 @@ func persistencePath(p string) bool {
 
 // --- integrity -------------------------------------------------------------
 
-var dpkgVerifyLine = regexp.MustCompile(`^([.?A-Za-z0-9]{9})\s+(c?)\s*(/\S+)`)
+var dpkgVerifyLine = regexp.MustCompile(`^([.?A-Za-z0-9]{9})\s+(c?)\s*(/.*?)\r?$`)
 
 func (an *analysis) loadPackages() {
 	an.owners, an.modified = map[string]string{}, map[string]bool{}
