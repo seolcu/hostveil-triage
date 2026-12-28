@@ -2,6 +2,7 @@ package triage
 
 import (
 	"fmt"
+	"path"
 	"sort"
 	"strings"
 	"time"
@@ -113,6 +114,16 @@ func Diff(baselineDir, currentDir string) (*DiffResult, error) {
 				}
 			}
 			sort.Strings(b[0].Uncompared)
+		} else if l.name == "suid" && len(b) > 0 {
+			older := olderSetuid(base, curr, b[0].Reason)
+			for _, ch := range found.Changes {
+				if older(ch.Subject) {
+					b[0].Uncompared = append(b[0].Uncompared, ch.Subject)
+				} else {
+					res.addChanges(true, ch)
+				}
+			}
+			sort.Strings(b[0].Uncompared)
 		} else {
 			res.addChanges(len(b) > 0, found.Changes...)
 		}
@@ -171,12 +182,48 @@ func compromiseByItself(ch DiffChange, owners map[string]string) bool {
 	return false
 }
 
+// olderSetuid returns a test for programs that were already setuid when a
+// partial baseline missed them. A package owns such a program, and its ctime,
+// which chmod updates, is older than the baseline. Ownership alone would also
+// excuse a packaged program an intruder made setuid.
+func olderSetuid(base, curr *bundle, reason string) func(string) bool {
+	owners, changed, rows := packageOwnerMap(curr), map[string]bool{}, parseSetuid(curr)
+	if _, text, ok := curr.one("pkg-verify"); ok {
+		for _, l := range lines(text) {
+			if m := dpkgVerifyLine.FindStringSubmatch(l); m != nil && strings.ContainsAny(m[1], "5M") {
+				changed[m[3]] = true
+			}
+		}
+	}
+	started := base.m.StartedUTC.Truncate(time.Second) // a listing has whole seconds
+	return func(p string) bool {
+		owner, ctime := owners[p], rows[p]
+		return owner != "" && owner != "-" && !changed[p] &&
+			!ctime.IsZero() && ctime.Before(started) && walkMissed(reason, p)
+	}
+}
+
+// walkMissed reports whether the error of a walk says it may not have reached
+// p: it stopped early, or it names p or a directory above it.
+func walkMissed(reason, p string) bool {
+	if strings.HasPrefix(reason, walkInterrupted) || strings.HasPrefix(reason, walkStopped) {
+		return true
+	}
+	for ; p != "/" && p != "."; p = path.Dir(p) {
+		if strings.Contains("; "+reason, "; "+p+": ") {
+			return true
+		}
+	}
+	return false
+}
+
+// packageOwnerMap reads the owners by path as parseSetuid returns it.
 func packageOwnerMap(b *bundle) map[string]string {
 	out := map[string]string{}
 	if _, text, ok := b.one("pkg-owner"); ok {
 		for _, l := range lines(text) {
-			if p, owner, ok := strings.Cut(l, "\t"); ok {
-				out[p] = owner
+			if i := strings.LastIndexByte(l, '\t'); i >= 0 {
+				out[field(l[:i])] = l[i+1:]
 			}
 		}
 	}
@@ -428,7 +475,8 @@ func diffArtifactSet(base, curr *bundle, name, category string, verdict Verdict,
 func diffPreload(base, curr *bundle, res *DiffResult) {
 	_, bText, _ := base.one("preload")
 	_, cText, _ := curr.one("preload")
-	bTrim, cTrim := strings.TrimSpace(bText), strings.TrimSpace(cText)
+	// The loader takes any other whitespace as part of a name.
+	bTrim, cTrim := strings.Trim(bText, " \t\n"), strings.Trim(cText, " \t\n")
 	if bTrim == cTrim || cTrim == "" {
 		return
 	}
@@ -444,10 +492,9 @@ func diffPreload(base, curr *bundle, res *DiffResult) {
 }
 
 func diffSUID(base, curr *bundle, res *DiffResult) {
-	bSet := parseFirstColSet(base, "suid", true)
-	cSet := parseFirstColSet(curr, "suid", true)
-	for p := range cSet {
-		if !bSet[p] {
+	before := parseSetuid(base)
+	for p := range parseSetuid(curr) {
+		if _, existed := before[p]; !existed {
 			res.Changes = append(res.Changes, DiffChange{
 				Category: "suid",
 				Action:   "added",
@@ -460,21 +507,24 @@ func diffSUID(base, curr *bundle, res *DiffResult) {
 	}
 }
 
-func parseFirstColSet(b *bundle, name string, skipHeader bool) map[string]bool {
-	out := map[string]bool{}
-	_, text, ok := b.one(name)
+// parseSetuid returns the ctime of each listed program, zero if unreadable.
+// Paths are compared as written, because a name may end in a space. v1.0.1 did
+// not escape a tab in one, so the columns are counted from the end.
+func parseSetuid(b *bundle) map[string]time.Time {
+	out := map[string]time.Time{}
+	_, text, ok := b.one("suid")
 	if !ok {
 		return out
 	}
-	ls := lines(text)
-	if skipHeader && len(ls) > 0 {
-		ls = ls[1:]
-	}
-	for _, l := range ls {
-		p, _, _ := strings.Cut(l, "\t")
-		p = strings.TrimSpace(p)
-		if p != "" {
-			out[p] = true
+	for _, l := range lines(text)[1:] {
+		if strings.TrimSpace(l) == "" {
+			continue
+		}
+		f := strings.Split(l, "\t")
+		name := max(1, len(f)-strings.Count(walkHeader, "\t"))
+		ctime, _ := time.Parse(time.RFC3339, strings.TrimSpace(f[len(f)-1]))
+		if p := field(strings.Join(f[:name], "\t")); p != "" {
+			out[p] = ctime
 		}
 	}
 	return out
