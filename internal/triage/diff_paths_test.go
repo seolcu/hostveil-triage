@@ -130,6 +130,9 @@ func TestDiffDoesNotReportOlderPackagedSetuidThatThePartialBaselineMissed(t *tes
 		if tc.owner == "" {
 			tc.owner = su + "\tutil-linux\n"
 		}
+		if tc.verify == "" {
+			tc.verify = "??5?????? c /etc/ssh/sshd_config\n"
+		}
 		sudo := suidRow("/usr/bin/chsh", beforeBaseline)
 		base := startedAt(t, diffBundle(t, map[string]diffArt{
 			"suid":       suidListing(tc.reason, sudo),
@@ -144,6 +147,80 @@ func TestDiffDoesNotReportOlderPackagedSetuidThatThePartialBaselineMissed(t *tes
 		uncompared := strings.Contains(DiffReport(d), "in the current bundle: `"+su+"`")
 		if ch := changeOf(d, su); (ch == nil) != tc.older || uncompared != tc.older {
 			t.Errorf("%s: changes = %+v, gaps = %+v", name, d.Changes, d.Gaps)
+		}
+	}
+}
+
+// partialSetuid compares a baseline whose setuid walk failed as reason says
+// with a bundle that lists one more packaged program, older than the baseline.
+func partialSetuid(t *testing.T, reason, roots, program string, verify *diffArt) *DiffResult {
+	t.Helper()
+	baseline := time.Date(2026, 12, 1, 0, 0, 0, 0, time.UTC)
+	chsh := suidRow("/usr/bin/chsh", beforeBaseline)
+	listing := suidListing(reason, chsh)
+	listing.a.Source = roots
+	change := map[string]diffArt{
+		"suid":      suidListing("", chsh, suidRow(program, beforeBaseline)),
+		"pkg-owner": {Artifact{Kind: "command"}, program + "\tutil-linux\n"},
+	}
+	var drop []string
+	if verify == nil {
+		drop = []string{"pkg-verify"}
+	} else {
+		change["pkg-verify"] = *verify
+	}
+	return mustDiff(t, startedAt(t, diffBundle(t, map[string]diffArt{"suid": listing}), baseline),
+		startedAt(t, diffBundle(t, change, drop...), baseline.AddDate(0, 0, 27)))
+}
+
+// A program is not left out of the changes as unmodified when nothing checked it.
+func TestDiffKeepsSetuidProgramsThatNoVerificationCleared(t *testing.T) {
+	const su, other = "/usr/bin/su", "??5?????? c /etc/ssh/sshd_config\n"
+	dpkg := []string{"dpkg", "--verify"}
+	for name, tc := range map[string]struct {
+		verify *diffArt
+		older  bool
+	}{
+		"nothing changed":         {&diffArt{Artifact{Kind: "command", Argv: dpkg}, ""}, true},
+		"another file changed":    {&diffArt{Artifact{Kind: "command", Argv: dpkg}, other}, true},
+		"non-zero with an answer": {&diffArt{Artifact{Kind: "command", Error: "exit status 1"}, other}, true},
+		"rpm counts its failures": {&diffArt{Artifact{Kind: "command", Argv: []string{"rpm", "-Va"}, Error: "exit status 2"}, other}, true},
+		"not in the bundle":       {nil, false},
+		"timed out":               {&diffArt{Artifact{Kind: "command", Error: "dpkg did not respond within 5m0s"}, ""}, false},
+		"timed out part way":      {&diffArt{Artifact{Kind: "command", Error: "dpkg did not respond within 5m0s"}, other}, false},
+		"no package tool":         {&diffArt{Artifact{Kind: "command", Error: "no dpkg or rpm, so installed files were not checked against their packages"}, ""}, false},
+		"dpkg gave up part way":   {&diffArt{Artifact{Kind: "command", Argv: dpkg, Error: "exit status 2: dpkg: unrecoverable fatal error"}, other}, false},
+		"content not readable":    {&diffArt{Artifact{Kind: "command", Error: "exit status 1"}, "..?......    " + su + "\n"}, false},
+	} {
+		d := partialSetuid(t, "/usr/bin: permission denied", "", su, tc.verify)
+		if ch := changeOf(d, su); (ch == nil) != tc.older || (ch != nil && ch.Verdict != Compromise) {
+			t.Errorf("%s: changes = %+v, gaps = %+v", name, d.Changes, d.Gaps)
+		}
+	}
+}
+
+// Another account can name a directory so that the walk's error reads like one
+// about /usr/bin.
+func TestDiffDoesNotTakeAPathFromInsideANameInAWalkError(t *testing.T) {
+	const su, denied = "/usr/bin/su", ": permission denied"
+	roots := strings.Join(suidRoots, " ")
+	verified := &diffArt{Artifact{Kind: "command"}, ""}
+	for _, tc := range []struct {
+		reason, roots string
+		older         bool
+	}{
+		{"/tmp/x; /usr/bin: y" + denied, roots, false},
+		{"/tmp/x; /usr/bin: y" + denied, "", false},
+		{"/tmp/x: another filesystem, not walked; /usr/bin: y" + denied, roots, false},
+		{"/tmp/x" + denied + "; /usr/bin" + denied + "; /tmp/z" + denied, roots, false},
+		{"/usr/bin" + denied + "; /tmp/x; /usr/sbin: y" + denied, roots, true},
+		{"/usr/lib/x" + denied + "; /usr" + denied, roots, true},
+		{"/usr/a; /opt/b" + denied + "; /usr/bin" + denied, roots, true},
+		{"/usr/bin" + denied + "; and 3 more", roots, true},
+	} {
+		d := partialSetuid(t, tc.reason, tc.roots, su, verified)
+		if ch := changeOf(d, su); (ch == nil) != tc.older {
+			t.Errorf("%q with roots %q: changes = %+v, gaps = %+v", tc.reason, tc.roots, d.Changes, d.Gaps)
 		}
 	}
 }

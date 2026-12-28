@@ -11,6 +11,7 @@ import (
 	"io"
 	"io/fs"
 	"net"
+	"net/netip"
 	"net/url"
 	"os"
 	"path"
@@ -19,6 +20,7 @@ import (
 	"sort"
 	"strconv"
 	"strings"
+	"sync"
 	"time"
 	_ "time/tzdata" // the machine analysing a bundle may have no zone files
 
@@ -850,9 +852,13 @@ var (
 	// The client picks the user name, so it may hold spaces and brackets. A
 	// quote in it is logged escaped, so only a real time comes before a bare one.
 	spacedUserLine = regexp.MustCompile(`^(?:\S+:\d+ )?(\S+) - .*? \[(\d{2}/\w{3}/\d{4}:\d{2}:\d{2}:\d{2}(?:[.,]\d+)? [+-]\d{4})\] "(\S+) (\S+)[^"]*" (\d{3}) `)
-	probePath      = regexp.MustCompile(`(?i)(/\.env|/\.git/|/\.htpasswd|/\.aws/|phpmyadmin|/wp-login\.php|/wp-admin|/xmlrpc\.php|/cgi-bin/|\.\./|%2e%2e|/etc/passwd|/actuator|/server-status|/vendor/phpunit)`)
-	uploadExec     = regexp.MustCompile(`(?i)/(?:uploads?|files|tmp|temp|cache|images?|media|storage|attachments?)/[^?]*\.(?:php\d?|phtml|phar|jsp|aspx?|cgi)(?:[?/]|$)`)
-	exportPath     = regexp.MustCompile(`(?i)/(?:export|download|backup|dump)(?:/|\b)`)
+	hostPort       = regexp.MustCompile(`^\S+:\d+$`)
+	// In a log that puts a virtual host first, no line has only three fields
+	// before the time, and no client can make one.
+	ordinaryLine = regexp.MustCompile(`(?m)^\S+ \S+ \S+ \[\d{2}/\w{3}/\d{4}:[^\]\n]*\] "`)
+	probePath    = regexp.MustCompile(`(?i)(/\.env|/\.git/|/\.htpasswd|/\.aws/|phpmyadmin|/wp-login\.php|/wp-admin|/xmlrpc\.php|/cgi-bin/|\.\./|%2e%2e|/etc/passwd|/actuator|/server-status|/vendor/phpunit)`)
+	uploadExec   = regexp.MustCompile(`(?i)/(?:uploads?|files|tmp|temp|cache|images?|media|storage|attachments?)/[^?]*\.(?:php\d?|phtml|phar|jsp|aspx?|cgi)(?:[?/]|$)`)
+	exportPath   = regexp.MustCompile(`(?i)/(?:export|download|backup|dump)(?:/|\b)`)
 )
 
 // matchAccessLine splits a combined log line and reads its time; the fields are
@@ -866,7 +872,8 @@ func matchAccessLine(l string) ([]string, time.Time) {
 	t, ok := accessTime(m)
 	if ok {
 		first, rest, _ := strings.Cut(l, " ")
-		if m[1] != "-" || net.ParseIP(first) == nil || strings.HasPrefix(rest, "- - ") {
+		_, user, _ := strings.Cut(rest, " ")
+		if isAddress(m[1]) || !isAddress(first) || strings.HasPrefix(user, "- ") {
 			return m, t
 		}
 	}
@@ -874,10 +881,53 @@ func matchAccessLine(l string) ([]string, time.Time) {
 	if st, sok := accessTime(s); sok {
 		return s, st
 	}
+	s = matchIdentLine(l)
+	if st, sok := accessTime(s); sok {
+		return s, st
+	}
 	if ok {
 		return m, t
 	}
 	return nil, time.Time{}
+}
+
+// matchIdentLine reads a spaced user name after an ident, which IdentityCheck
+// fills with what the client's host answered. A proxy in front of the client
+// leaves the same shape, so where that is possible the address is unknownClient.
+func matchIdentLine(l string) []string {
+	client, rest, _ := strings.Cut(l, " ")
+	if !isAddress(client) && hostPort.MatchString(client) {
+		client, rest, _ = strings.Cut(rest, " ")
+	}
+	ident, user, _ := strings.Cut(rest, " ")
+	if !isAddress(client) {
+		return nil
+	}
+	m := spacedUserLine.FindStringSubmatch("x - " + user)
+	if m == nil {
+		return nil
+	}
+	m[1] = client
+	if strings.HasPrefix(user, "- ") || isAddress(strings.Trim(ident, `",()[]`)) {
+		m[1] = unknownClient
+	}
+	return m
+}
+
+// unknownClient marks a request whose line does not say which field is the
+// client. Such requests are judged, but not counted by address.
+const unknownClient = ""
+
+func isAddress(s string) bool {
+	_, err := netip.ParseAddr(s)
+	return err == nil
+}
+
+// hostBeforeNoAddress reports whether m took its address from a line shaped
+// like "host - - user [time]", where the first "-" may be the address.
+func hostBeforeNoAddress(l string, m []string) bool {
+	rest, ok := strings.CutPrefix(l, m[1]+" - - ")
+	return ok && m[1] != "-" && !isAddress(m[1]) && !strings.HasPrefix(rest, "[")
 }
 
 func accessTime(m []string) (time.Time, bool) {
@@ -900,7 +950,9 @@ func (an *analysis) webHits() []hit {
 	var out []hit
 	sources := append(an.b.all("web-log"), an.b.all("container-log")...)
 	for _, a := range sources {
-		for i, l := range lines(an.b.text(a)) {
+		text := an.b.text(a)
+		clientFirst := sync.OnceValue(func() bool { return ordinaryLine.MatchString(text) })
+		for i, l := range lines(text) {
 			if jh, ok := parseJSONWebHit(l, a, i+1, an.since); ok {
 				if u, err := url.PathUnescape(jh.path); err == nil {
 					jh.path = u
@@ -911,6 +963,9 @@ func (an *analysis) webHits() []hit {
 			m, t := matchAccessLine(l)
 			if m == nil || t.Before(an.since) {
 				continue
+			}
+			if hostBeforeNoAddress(l, m) && !clientFirst() {
+				m[1] = unknownClient
 			}
 			st, _ := strconv.Atoi(m[5])
 			p := m[4]
@@ -939,8 +994,14 @@ func (an *analysis) web() {
 	errs := map[string]int{}
 	exports := map[string][]hit{}
 	var probeHits, uploads, largeReqs []hit
+	unknown := 0
 	for _, h := range hits {
-		if h.status >= 400 && h.status < 500 {
+		counted := h.ip != unknownClient
+		if !counted {
+			unknown++
+			h.ip = "-"
+		}
+		if counted && h.status >= 400 && h.status < 500 {
 			errs[h.ip]++
 		}
 		ok := h.status >= 200 && h.status < 300
@@ -950,12 +1011,17 @@ func (an *analysis) web() {
 		if ok && uploadExec.MatchString(h.path) {
 			uploads = append(uploads, h)
 		}
-		if ok && h.method == "GET" && exportPath.MatchString(h.path) {
+		if counted && ok && h.method == "GET" && exportPath.MatchString(h.path) {
 			exports[h.ip] = append(exports[h.ip], h)
 		}
 		if (h.method == "POST" || h.method == "PUT") && h.reqSize >= 65536 && (ok || h.status >= 500) {
 			largeReqs = append(largeReqs, h)
 		}
+	}
+
+	if unknown > 0 {
+		an.res.Gaps = append(an.res.Gaps, Gap{Question: "Did one address scan the web server or download many exports?",
+			Reason: fmt.Sprintf("The access logs do not say clearly which client sent %d requests, so these were not counted by address.", unknown)})
 	}
 
 	scanners, probes := 0, 0
