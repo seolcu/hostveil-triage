@@ -630,8 +630,8 @@ func parseJSONWebHit(line string, a Artifact, lineNo int, since time.Time) (hit,
 
 // trailingReqSize extracts Apache %I / Nginx $request_length when appended
 // at the end of a combined access log line (e.g. `"Mozilla/5.0" 65536 1200`
-// or `"Mozilla/5.0" 65536 0.012`).
-var trailingReqSizeRe = regexp.MustCompile(`" "[^"]*"\s+(\d+)(?:\s+[\d.]+)?\s*$`)
+// or `"Mozilla/5.0" 65536 0.012`). Apache writes a quote in the user agent as \".
+var trailingReqSizeRe = regexp.MustCompile(`" "(?:[^"\\]|\\.)*"\s+(\d+)(?:\s+[\d.]+)?\s*$`)
 
 func parseTrailingReqSize(line string) int64 {
 	m := trailingReqSizeRe.FindStringSubmatch(line)
