@@ -205,6 +205,31 @@ func TestDiffKeepsSetuidProgramsThatNoVerificationCleared(t *testing.T) {
 	}
 }
 
+// A package check whose output cannot be read clears nothing, though the manifest
+// says it succeeded.
+func TestDiffKeepsSetuidProgramsWhoseVerificationCannotBeRead(t *testing.T) {
+	const su = "/usr/bin/su"
+	baseline := time.Date(2026, 12, 1, 0, 0, 0, 0, time.UTC)
+	chsh := suidRow("/usr/bin/chsh", beforeBaseline)
+	base := startedAt(t, diffBundle(t, map[string]diffArt{"suid": suidListing("/usr/bin: permission denied", chsh)}), baseline)
+	for _, readable := range []bool{true, false} {
+		curr := startedAt(t, diffBundle(t, map[string]diffArt{
+			"suid":       suidListing("", chsh, suidRow(su, beforeBaseline)),
+			"pkg-owner":  {Artifact{Kind: "command"}, su + "\tutil-linux\n"},
+			"pkg-verify": {Artifact{Kind: "command", Argv: []string{"dpkg", "--verify"}}, "??5?????? c /etc/ssh/sshd_config\n"},
+		}), baseline.AddDate(0, 0, 27))
+		if !readable {
+			if err := os.Remove(filepath.Join(curr, "artifacts", "pkg-verify")); err != nil {
+				t.Fatal(err)
+			}
+		}
+		d := mustDiff(t, base, curr)
+		if ch := changeOf(d, su); (ch == nil) != readable {
+			t.Errorf("readable %v: changes = %+v, gaps = %+v", readable, d.Changes, d.Gaps)
+		}
+	}
+}
+
 // Another account can name a directory so that the walk's error reads like one
 // about /usr/bin.
 func TestDiffDoesNotTakeAPathFromInsideANameInAWalkError(t *testing.T) {

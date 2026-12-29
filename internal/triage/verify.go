@@ -46,25 +46,30 @@ func rpmFailed(errs []string) bool {
 }
 
 // text bounds the lines and writes out control codes, which a package's script
-// can print. A line is kept once, and the last one always, so that earlier ones
-// do not push out what stopped the check.
+// can print. A line is kept once. The last one always ends the text, also when it
+// repeats an earlier one, because it is often what stopped the check.
 func (u unchecked) text() string {
-	var kept []string
-	seen := map[string]bool{}
-	for _, l := range u {
+	if len(u) == 0 {
+		return ""
+	}
+	bounded := func(l string) string {
 		if r := []rune(l); len(r) > maxUncheckedLine {
 			l = string(r[:maxUncheckedLine]) + "…"
 		}
-		if l = Printable(l); !seen[l] {
+		return Printable(l)
+	}
+	var kept []string
+	last := bounded(u[len(u)-1])
+	seen := map[string]bool{last: true}
+	for _, l := range u {
+		if l = bounded(l); !seen[l] {
 			seen[l] = true
 			kept = append(kept, l)
 		}
 	}
+	kept = append(kept, last)
 	if n := len(kept) - maxUnchecked; n > 0 {
 		kept = append(kept[:maxUnchecked-1], fmt.Sprintf("and %d more lines", n), kept[len(kept)-1])
-	}
-	if len(kept) == 0 {
-		return ""
 	}
 	return strings.Join(kept, "\n") + "\n"
 }
