@@ -224,6 +224,7 @@ type analysis struct {
 	loc      *time.Location // the collected host's time zone
 	res      Result
 	sshRead  []located         // what sshLines returned, kept because two rules read it
+	twofold  []logLines        // access log lines with a second request after the status
 	svcUID   map[string]string // uid -> name of the web-server accounts
 }
 
@@ -951,6 +952,56 @@ func matchLooseLine(l string) ([]string, time.Time) {
 }
 
 var (
+	// The end of a quoted field, a status, and at once a second quoted request.
+	statusThenRequest = regexp.MustCompile(`^" \d{3} "[A-Z]+ `)
+	// The protocol at the end of a request. nginx answers HTTP/1.10, and httpd a
+	// small "http" where it is told to.
+	endsWithProtocol = regexp.MustCompile(`(?i) HTTP/\d+(?:\.\d+)?$`)
+)
+
+// twofoldRequest reports whether the field read as the request has no protocol
+// and a quoted request with one follows the status at once. The format may put
+// the User-Agent first, or the client may have sent that Referer, and one line
+// does not say which.
+func twofoldRequest(l, status string) bool {
+	// A usual line has a size here, and stops at this.
+	if !strings.Contains(l, `" `+status+` "`) {
+		return false
+	}
+	at := timeBeforeRequest(l)
+	if at == nil {
+		return false
+	}
+	first := l[at[1]:]
+	end := closingQuote(first)
+	if end < 0 || hasProtocol(first[:end]) || !statusThenRequest.MatchString(first[end:]) {
+		return false
+	}
+	second := first[end+len(`" 200 "`):]
+	end = closingQuote(second)
+	return end >= 0 && hasProtocol(second[:end])
+}
+
+// closingQuote is where the first quote that is not escaped stands, or -1.
+func closingQuote(s string) int {
+	for i := 0; i < len(s); i++ {
+		switch s[i] {
+		case '\\':
+			i++
+		case '"':
+			return i
+		}
+	}
+	return -1
+}
+
+// hasProtocol matches only the end of a request, however long it is.
+func hasProtocol(request string) bool {
+	request = strings.TrimRight(request, " ")
+	return endsWithProtocol.MatchString(request[max(0, len(request)-16):])
+}
+
+var (
 	// What an access log writes for a connection without a request ("-" 408), and
 	// for a request without an answer. Neither has anything to judge.
 	notServed = regexp.MustCompile(`^(?:[^"\\]|\\.)*" (?:[013-9]\d{2}|[0-]\s[0-])(?:\s|$)`)
@@ -1029,19 +1080,18 @@ func (h hit) evidence() Evidence {
 	return Evidence{Artifact: h.at.art.Path, Line: h.at.line, Text: h.at.text, noClient: h.noClient}
 }
 
-// unreadLog counts the lines of one log that record requests in a form no
-// matcher reads.
-type unreadLog struct {
+// logLines counts some of the lines of one log.
+type logLines struct {
 	source string
 	lines  int
 }
 
-func (an *analysis) webHits() (out []hit, unread []unreadLog) {
+func (an *analysis) webHits() (out []hit, unread []logLines) {
 	sources := append(an.b.all("web-log"), an.b.all("container-log")...)
 	for _, a := range sources {
 		text := an.b.text(a)
 		clientFirst := sync.OnceValue(func() bool { return ordinaryLine.MatchString(text) })
-		missed := 0
+		missed, twofold := 0, 0
 		all := lines(text)
 		for i, l := range all {
 			if jh, ok := parseJSONWebHit(l, a, i+1); ok {
@@ -1068,6 +1118,9 @@ func (an *analysis) webHits() (out []hit, unread []unreadLog) {
 			if t.Before(an.since) {
 				continue
 			}
+			if twofoldRequest(l, m[5]) {
+				twofold++ // judged as read, and named for a person to look at
+			}
 			if hostBeforeNoAddress(l, m) && !clientFirst() {
 				m[1] = unknownClient
 			}
@@ -1086,23 +1139,43 @@ func (an *analysis) webHits() (out []hit, unread []unreadLog) {
 				at:      located{a, i + 1, l, t.UTC()},
 			})
 		}
+		src := a.Source
+		if src == "" {
+			src = a.Path
+		}
 		if missed > 0 {
-			src := a.Source
-			if src == "" {
-				src = a.Path
-			}
-			unread = append(unread, unreadLog{src, missed})
+			unread = append(unread, logLines{src, missed})
+		}
+		if twofold > 0 {
+			an.twofold = append(an.twofold, logLines{src, twofold})
 		}
 	}
 	return out, unread
 }
 
-// unreadRequests names the logs and counts their lines. The lines themselves are
-// not quoted, because a client chose most of their text.
-func (an *analysis) unreadRequests(logs []unreadLog) {
+// unreadRequests names the logs with lines that were not read.
+func (an *analysis) unreadRequests(logs []logLines) {
 	if len(logs) == 0 {
 		return
 	}
+	an.res.Gaps = append(an.res.Gaps, Gap{Question: "Which web requests are in the access log lines that could not be read?",
+		Reason: "These logs have lines that record a web request in a form triage does not read, with the number of lines: " + countLines(logs) + "."})
+}
+
+// twofoldRequests names the logs with lines that can be read two ways.
+func (an *analysis) twofoldRequests() {
+	if len(an.twofold) == 0 {
+		return
+	}
+	an.res.Gaps = append(an.res.Gaps, Gap{Question: "Which requests do the access log lines with two quoted requests record?",
+		Reason: "These logs have lines where a quoted request follows the status and the field before it has no protocol. " +
+			"Triage judged the field before the status. If the log puts the User-Agent there, the request after the status was not judged. " +
+			"The number of lines: " + countLines(an.twofold) + "."})
+}
+
+// countLines names the logs and counts their lines. The lines themselves are
+// not quoted, because a client chose most of their text.
+func countLines(logs []logLines) string {
 	var parts []string
 	for _, u := range logs[:min(10, len(logs))] {
 		parts = append(parts, fmt.Sprintf("%s (%d)", u.source, u.lines))
@@ -1111,13 +1184,13 @@ func (an *analysis) unreadRequests(logs []unreadLog) {
 	if n := len(logs) - len(parts); n > 0 {
 		more = fmt.Sprintf("; and %d more", n)
 	}
-	an.res.Gaps = append(an.res.Gaps, Gap{Question: "Which web requests are in the access log lines that could not be read?",
-		Reason: "These logs have lines that record a web request in a form triage does not read, with the number of lines: " + strings.Join(parts, "; ") + more + "."})
+	return strings.Join(parts, "; ") + more
 }
 
 func (an *analysis) web() {
 	hits, unread := an.webHits()
 	an.unreadRequests(unread)
+	an.twofoldRequests()
 	if len(hits) == 0 {
 		return
 	}
@@ -1657,6 +1730,11 @@ func (an *analysis) collection() {
 		if reason == "" {
 			reason = an.b.unread[a.Path]
 		}
+		// The package check exits non-zero when it lists a changed file, and
+		// can exit 0 having skipped some.
+		if a.Name == "pkg-verify" && an.b.unread[a.Path] == "" {
+			reason = an.b.verifyIncomplete(a)
+		}
 		if reason == "" {
 			continue
 		}
@@ -1671,8 +1749,7 @@ func (an *analysis) collection() {
 			logs = append(logs, src+" ("+reason+")")
 			continue
 		}
-		// The package check exits non-zero when it lists a changed file.
-		if !ok || seen[q] || (a.Name == "pkg-verify" && ordinaryExit(a) && an.b.unread[a.Path] == "") {
+		if !ok || seen[q] {
 			continue
 		}
 		seen[q] = true

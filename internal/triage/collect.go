@@ -296,7 +296,7 @@ func (c *collector) procExe(phase int) {
 	// or a replaced ps could switch the comparison off.
 	psFailed := false
 	for _, done := range c.artifacts {
-		psFailed = psFailed || done.Name == "ps" && done.Error != "" && !ordinaryExit(done)
+		psFailed = psFailed || done.Name == "ps" && done.Error != "" && !ordinaryExit(done, nil)
 	}
 	if pidAges.Len() > 0 && !psFailed {
 		pa := Artifact{Name: "proc-pids", Path: c.next("proc-pids", "tsv"), Phase: phase, Kind: "procfs", Source: "/proc/* (running before ps)"}
@@ -920,13 +920,40 @@ func unmergedPath(p string) string {
 func (c *collector) packageVerify(ctx context.Context, phase int) {
 	switch {
 	case platform.Has(c.opts.Runner, "dpkg"):
-		c.command(ctx, phase, "pkg-verify", "dpkg", "--verify")
+		c.verify(ctx, phase, "dpkg", "--verify")
 	case platform.Has(c.opts.Runner, "rpm"):
-		c.command(ctx, phase, "pkg-verify", "rpm", "-Va")
+		c.verify(ctx, phase, "rpm", "-Va")
 	default:
 		c.record(Artifact{Name: "pkg-verify", Path: c.next("pkg-verify", "txt"), Phase: phase, Kind: "command",
 			Error: "no dpkg or rpm, so installed files were not checked against their packages"}, nil)
 	}
+}
+
+// verify runs the package check. What it wrote to stderr about evidence it could
+// not read goes beside it, because the check can still exit 0 then.
+func (c *collector) verify(ctx context.Context, phase int, argv ...string) {
+	a := Artifact{Name: "pkg-verify", Path: c.next("pkg-verify", "txt"), Phase: phase, Kind: "command", Argv: argv}
+	cctx, cancel := context.WithTimeout(ctx, commandTimeout)
+	defer cancel()
+	out, stderr, cut, err := c.opts.Runner.RunStderr(cctx, argv[0], argv[1:]...)
+	if err != nil {
+		a.Error = err.Error()
+	}
+	c.record(a, out)
+
+	found := uncheckedLines(argv[0], string(stderr))
+	// An empty list for a failed rpm check says all of stderr was looked at,
+	// where the artifact's error holds only its start.
+	examined := argv[0] == "rpm" && len(stderr) > 0 && strings.HasPrefix(a.Error, "exit status ")
+	if len(found) == 0 && !cut && !examined {
+		return
+	}
+	e := Artifact{Name: verifyStderr, Path: c.next(verifyStderr, "txt"), Phase: phase, Kind: "derived",
+		Source: "stderr of " + strings.Join(argv, " ")}
+	if cut {
+		e.Error = "the package check wrote too many errors and only the first were read"
+	}
+	c.record(e, []byte(found.text()))
 }
 
 // hashFile opens without blocking and refuses anything but a regular file, so

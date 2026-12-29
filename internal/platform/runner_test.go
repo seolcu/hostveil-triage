@@ -174,3 +174,28 @@ func TestRunCombinedKeepsStderrInOrder(t *testing.T) {
 		t.Errorf("got %q, want %q", got, want)
 	}
 }
+
+// A package check exits 0 while saying on stderr what it skipped.
+func TestRunStderrKeepsStderrOfASuccessfulCommand(t *testing.T) {
+	out, errs, cut, err := DefaultRunner{}.RunStderr(context.Background(), "sh", "-c", "echo a; echo b >&2")
+	if string(out) != "a\n" || string(errs) != "b\n" || cut || err != nil {
+		t.Errorf("out = %q, errs = %q, cut = %v, err = %v", out, errs, cut, err)
+	}
+	_, errs, cut, err = DefaultRunner{}.RunStderr(context.Background(), "head", "-c", "2000000", "/dev/zero")
+	if len(errs) != 0 || cut || err != nil {
+		t.Errorf("errs = %d bytes, cut = %v, err = %v", len(errs), cut, err)
+	}
+	_, errs, cut, err = DefaultRunner{}.RunStderr(context.Background(), "sh", "-c", "head -c 2000000 /dev/zero >&2")
+	if len(errs) != maxStderrBytes || !cut || err != nil {
+		t.Errorf("errs = %d bytes, cut = %v, err = %v", len(errs), cut, err)
+	}
+}
+
+// A coloured warning from dpkg would not be recognised.
+func TestRunPinsDpkgColoursOff(t *testing.T) {
+	t.Setenv("DPKG_COLORS", "always")
+	out, err := DefaultRunner{}.Run(context.Background(), "sh", "-c", `echo "$DPKG_COLORS"`)
+	if string(out) != "never\n" || err != nil {
+		t.Errorf("out = %q, err = %v", out, err)
+	}
+}
