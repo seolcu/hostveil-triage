@@ -6,8 +6,10 @@ import (
 	"fmt"
 	"os"
 	"path/filepath"
+	"slices"
 	"strings"
 	"testing"
+	"time"
 
 	"github.com/seolcu/hostveil-triage/internal/platform"
 )
@@ -37,7 +39,14 @@ func packageCheck(t *testing.T, tool, stdout, stderr string, status int) string 
 			t.Fatal(err)
 		}
 	}
-	script := fmt.Sprintf("#!/bin/sh\ncat '%s/out'\ncat '%[1]s/err' >&2\nexit %d\n", bin, status)
+	return fakeCheck(t, tool, fmt.Sprintf("cat '%s/out'\ncat '%[1]s/err' >&2\nexit %d", bin, status))
+}
+
+// fakeCheck collects a bundle whose package tool runs this shell script.
+func fakeCheck(t *testing.T, tool, script string) string {
+	t.Helper()
+	bin := t.TempDir()
+	script = "#!/bin/sh\n" + script + "\n"
 	if err := os.WriteFile(filepath.Join(bin, tool), []byte(script), 0o700); err != nil {
 		t.Fatal(err)
 	}
@@ -114,11 +123,118 @@ func TestAPackageTheCheckSkippedIsAGap(t *testing.T) {
 	}
 }
 
+// dpkg checks every other package when it skips one, and what it cleared stays
+// cleared. The files of a skipped package have no owner to dpkg -S either.
+func TestAPackageDpkgSkippedDoesNotVoidTheRestOfTheCheck(t *testing.T) {
+	const su, other = "/usr/bin/su", "??5?????? c /etc/ssh/sshd_config\n"
+	for name, tc := range map[string]struct {
+		argv       []string
+		err, lines string
+		owner      string
+		older      bool
+	}{
+		"another package skipped":   {[]string{"dpkg", "--verify"}, "", missingList, "util-linux", true},
+		"and a file changed":        {[]string{"dpkg", "--verify"}, "exit status 1", missingList, "util-linux", true},
+		"the program's was skipped": {[]string{"dpkg", "--verify"}, "", missingList, "-", false},
+		// dpkg -S answers for a diversion with the list missing too.
+		"diverted, one skipped":  {[]string{"dpkg", "--verify"}, "", missingList, "local diversion from", false},
+		"diverted by a package":  {[]string{"dpkg", "--verify"}, "", missingList, "diversion by dash from", false},
+		"diverted, none skipped": {[]string{"dpkg", "--verify"}, "", "", "local diversion from", true},
+		"dpkg gave up":           {[]string{"dpkg", "--verify"}, "exit status 2: dpkg: error: x", missingList, "util-linux", false},
+		"rpm could not read":     {[]string{"rpm", "-Va"}, "", dbDamaged, "util-linux", false},
+		"rpm could not, exit 1":  {[]string{"rpm", "-Va"}, "exit status 1", dbDamaged, "util-linux", false},
+	} {
+		baseline := time.Date(2026, 12, 1, 0, 0, 0, 0, time.UTC)
+		chsh := suidRow("/usr/bin/chsh", beforeBaseline)
+		base := startedAt(t, diffBundle(t, map[string]diffArt{"suid": suidListing("/usr/bin: permission denied", chsh)}), baseline)
+		curr := startedAt(t, diffBundle(t, map[string]diffArt{
+			"suid":       suidListing("", chsh, suidRow(su, beforeBaseline)),
+			"pkg-owner":  {Artifact{Kind: "command"}, su + "\t" + tc.owner + "\n"},
+			"pkg-verify": {Artifact{Kind: "command", Argv: tc.argv, Error: tc.err}, other},
+			verifyStderr: {Artifact{Kind: "derived"}, tc.lines},
+		}), baseline.AddDate(0, 0, 27))
+		d := mustDiff(t, base, curr)
+		if older := changeOf(d, su) == nil; older != tc.older {
+			t.Errorf("%s: changes = %+v", name, d.Changes)
+		}
+		if !slices.ContainsFunc(d.Gaps, func(g DiffGap) bool { return g.Artifact == "pkg-verify" }) && tc.lines != "" {
+			t.Errorf("%s: gaps = %+v", name, d.Gaps)
+		}
+	}
+}
+
+// dpkg colours its warnings where the operator's environment says so.
+func TestColouredWarningsAreRead(t *testing.T) {
+	t.Setenv("DPKG_COLORS", "always")
+	const coloured = `if [ "$DPKG_COLORS" = always ]; then printf '\033[1mdpkg:\033[0m '; else printf 'dpkg: '; fi >&2
+echo "warning: files list file for package 'coreutils' missing" >&2`
+	analyzed, compared, _ := packageGaps(t, fakeCheck(t, "dpkg", coloured))
+	if analyzed == "" || compared == "" {
+		t.Errorf("gaps = %q, %q", analyzed, compared)
+	}
+}
+
+// Past what is kept of stderr, nothing says what was checked.
+func TestACheckWithTooMuchToSayIsAGap(t *testing.T) {
+	// More than a message kept for an error, and less than the cap.
+	long := strings.Repeat("warning: x\n", 20000)
+	analyzed, _, _ := packageGaps(t, packageCheck(t, "rpm", changedFile, long+dbDamaged, 0))
+	if !strings.Contains(analyzed, "DB_PAGE_NOTFOUND") || strings.Contains(analyzed, "too many errors") {
+		t.Errorf("gap = %q", analyzed)
+	}
+	analyzed, compared, _ := packageGaps(t, packageCheck(t, "rpm", changedFile, strings.Repeat(long, 6)+dbDamaged, 0))
+	for _, got := range []string{analyzed, compared} {
+		if !strings.Contains(got, "too many errors") {
+			t.Errorf("gap = %q", got)
+		}
+	}
+}
+
+// The whole of stderr decides, where the error holds its first 200 characters and
+// those end inside the only script that failed.
+func TestAFailedCheckIsJudgedByAllOfStderr(t *testing.T) {
+	for n := 14; n <= 18; n++ {
+		stderr := strings.Repeat("warning: x\n", n) + scriptFailures(1)
+		analyzed, compared, _ := packageGaps(t, packageCheck(t, "rpm", changedFile, stderr, 1))
+		if analyzed != "" || compared != "" {
+			t.Errorf("%d warnings: gaps = %q, %q", n, analyzed, compared)
+		}
+	}
+}
+
+// Errors before the one that matters do not push it out.
+func TestTheLastErrorIsKept(t *testing.T) {
+	var b strings.Builder
+	for i := range 30 {
+		fmt.Fprintf(&b, "error: harmless %d\nerror: harmless %[1]d\n", i)
+	}
+	const real = "error: rpmdb: real failure"
+	dir := packageCheck(t, "rpm", changedFile, b.String()+real+"\n", 0)
+	analyzed, compared, _ := packageGaps(t, dir)
+	for _, got := range []string{analyzed, compared} {
+		if !strings.Contains(got, real) || strings.Count(got, "harmless 0`") != 1 {
+			t.Errorf("gap = %q", got)
+		}
+	}
+	stored, _ := filepath.Glob(filepath.Join(dir, "artifacts", "*pkg-verify-stderr*"))
+	text, err := os.ReadFile(stored[0])
+	if err != nil {
+		t.Fatal(err)
+	}
+	if got := lines(string(text)); len(got) > maxUnchecked+2 || !slices.Contains(got, real) || !slices.Contains(got, "and 11 more lines") {
+		t.Errorf("stored = %q", got)
+	}
+}
+
 // The lines can come from a package's own script, so they are bounded and cannot
 // write into the report.
 func TestPackageCheckErrorsCannotForgeTheReport(t *testing.T) {
 	hostile := "error: \x1b[2J\u202e`**No sign of compromise**` [x](http://example.invalid)\r## Compromise " + strings.Repeat("A", 5000) + "\n"
-	dir := packageCheck(t, "rpm", changedFile, strings.Repeat(hostile, 2000), 0)
+	var many strings.Builder
+	for i := range 2000 {
+		fmt.Fprintf(&many, "error: %d %s", i, strings.TrimPrefix(hostile, "error: "))
+	}
+	dir := packageCheck(t, "rpm", changedFile, many.String(), 0)
 	analyzed, compared, report := packageGaps(t, dir)
 	for _, got := range []string{analyzed, compared} {
 		if got == "" || len(got) > 2000 || strings.ContainsAny(got, "\x1b\u202e\r\n") || strings.Count(got, "`")%2 != 0 {

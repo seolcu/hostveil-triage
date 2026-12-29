@@ -200,10 +200,15 @@ func olderSetuid(base, curr *bundle, gap DiffGap) func(string) bool {
 			}
 		}
 	}
+	// dpkg -S answers for a diverted file also when the list of its package is
+	// missing, so where one was, that answer does not show the file was checked.
+	errs := verifyErrors(&curr.m)
+	skipped := errs != nil && (errs.Size > 0 || errs.Error != "")
 	started := base.m.StartedUTC.Truncate(time.Second) // a listing has whole seconds
 	return func(p string) bool {
 		owner, ctime := owners[p], rows[p]
-		return owner != "" && owner != "-" && !modified[p] &&
+		unchecked := skipped && strings.Contains(owner, "diversion ")
+		return owner != "" && owner != "-" && !unchecked && !modified[p] &&
 			!ctime.IsZero() && ctime.Before(started) && walkMissed(gap, p)
 	}
 }
@@ -222,13 +227,25 @@ func mergedUsr(setuid map[string]time.Time) bool {
 
 // verifyResults returns the files whose content or mode is not the package's,
 // or whose content could not be read ("?" in the third column). ok is false
-// when the check did not finish.
+// when the check did not compare the installed files.
 func verifyResults(b *bundle) (modified map[string]bool, ok bool) {
-	gaps, found := b.gapsIn("", "pkg-verify", "")
-	if !found || len(gaps) > 0 {
+	var text string
+	found := false
+	for _, a := range b.m.Artifacts {
+		if a.Name != "pkg-verify" {
+			continue
+		}
+		if !b.verifyCompared(a) {
+			return nil, false
+		}
+		text, found = b.text(a), true
+		if b.unread[a.Path] != "" {
+			return nil, false
+		}
+	}
+	if !found {
 		return nil, false
 	}
-	_, text, _ := b.one("pkg-verify")
 	modified = map[string]bool{}
 	for _, l := range lines(text) {
 		if m := dpkgVerifyLine.FindStringSubmatch(l); m != nil && (strings.ContainsAny(m[1], "5M") || m[1][2] == '?') {

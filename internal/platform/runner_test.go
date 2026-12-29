@@ -190,3 +190,12 @@ func TestRunStderrKeepsStderrOfASuccessfulCommand(t *testing.T) {
 		t.Errorf("errs = %d bytes, cut = %v, err = %v", len(errs), cut, err)
 	}
 }
+
+// A coloured warning from dpkg would not be recognised.
+func TestRunPinsDpkgColoursOff(t *testing.T) {
+	t.Setenv("DPKG_COLORS", "always")
+	out, err := DefaultRunner{}.Run(context.Background(), "sh", "-c", `echo "$DPKG_COLORS"`)
+	if string(out) != "never\n" || err != nil {
+		t.Errorf("out = %q, err = %v", out, err)
+	}
+}

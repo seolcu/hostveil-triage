@@ -46,19 +46,27 @@ func rpmFailed(errs []string) bool {
 }
 
 // text bounds the lines and writes out control codes, which a package's script
-// can print.
+// can print. A line is kept once, and the last one always, so that earlier ones
+// do not push out what stopped the check.
 func (u unchecked) text() string {
-	var b strings.Builder
-	for _, l := range u[:min(maxUnchecked, len(u))] {
+	var kept []string
+	seen := map[string]bool{}
+	for _, l := range u {
 		if r := []rune(l); len(r) > maxUncheckedLine {
 			l = string(r[:maxUncheckedLine]) + "…"
 		}
-		b.WriteString(Printable(l) + "\n")
+		if l = Printable(l); !seen[l] {
+			seen[l] = true
+			kept = append(kept, l)
+		}
 	}
-	if n := len(u) - maxUnchecked; n > 0 {
-		fmt.Fprintf(&b, "and %d more lines\n", n)
+	if n := len(kept) - maxUnchecked; n > 0 {
+		kept = append(kept[:maxUnchecked-1], fmt.Sprintf("and %d more lines", n), kept[len(kept)-1])
 	}
-	return b.String()
+	if len(kept) == 0 {
+		return ""
+	}
+	return strings.Join(kept, "\n") + "\n"
 }
 
 // verifyGaveUp reports whether a package check stopped part way. dpkg exits
@@ -119,7 +127,11 @@ func (b *bundle) verifyIncomplete(a Artifact) string {
 	// Each line is quoted as code, so it cannot pass for the report's own text.
 	var quoted []string
 	text := lines(b.text(*errs))
-	for _, l := range text[:min(3, len(text))] {
+	// The first two, and the last, which is often what ended the check.
+	if len(text) > 3 {
+		text = []string{text[0], text[1], text[len(text)-1]}
+	}
+	for _, l := range text {
 		if l != "" {
 			quoted = append(quoted, "`"+oneLine(l)+"`")
 		}
@@ -135,4 +147,15 @@ func (b *bundle) verifyIncomplete(a Artifact) string {
 		return reason
 	}
 	return reason + ": " + strings.Join(quoted, " ")
+}
+
+// verifyCompared reports whether the package check went through the installed
+// files, so that one it did not list passed. dpkg does even where it skips a
+// package without a file list, and dpkg -S names no owner for those files. rpm
+// that could not read its database may have checked none.
+func (b *bundle) verifyCompared(a Artifact) bool {
+	if len(a.Argv) > 0 && a.Argv[0] == "dpkg" {
+		return a.Error == "" || ordinaryExit(a, nil)
+	}
+	return b.verifyIncomplete(a) == ""
 }

@@ -51,7 +51,8 @@ const (
 // Run executes the command as argv, never through a shell.
 //
 // LC_ALL is pinned to C because the analysis matches English words in command
-// output, and sudo keeps the operator's locale.
+// output, and sudo keeps the operator's locale. DPKG_COLORS is pinned off,
+// because a colour code splits the start of a dpkg warning.
 func (r DefaultRunner) Run(ctx context.Context, name string, args ...string) ([]byte, error) {
 	out, _, _, err := r.run(ctx, false, name, args...)
 	return out, err
@@ -93,7 +94,7 @@ func (r DefaultRunner) run(ctx context.Context, combined bool, name string, args
 	stdout, stderr := &capped{limit: maxOut}, &capped{limit: maxStderrBytes}
 	cmd := exec.CommandContext(ctx, prog, args...) //nolint:gosec // G204: the command seam; argv only
 	cmd.WaitDelay = waitDelay
-	cmd.Env = append(os.Environ(), "LC_ALL=C")
+	cmd.Env = append(os.Environ(), "LC_ALL=C", "DPKG_COLORS=never")
 	cmd.Stdout, cmd.Stderr = stdout, stderr
 	if combined {
 		cmd.Stderr = stdout // the same writer, so os/exec uses one pipe
