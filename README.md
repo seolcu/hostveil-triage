@@ -39,7 +39,7 @@ Processes and sockets are read first, then the files that let a program survive 
 | Suspicious | Something a normal host also does, for you to confirm. |
 | Compromise | Something a healthy host does not do, such as a script run from an upload directory or a setuid program that no package installed. |
 
-Each item in `report.md` names the artifact and line it is based on. The report also lists the questions the bundle cannot answer because the host did not keep the evidence. Most of those come from Hostveil's forensic-readiness check (`hostveil scan --with forensic`), which triage runs if Hostveil is installed. A command that was not available and a log that could not be read are listed there too, including rotated logs compressed with xz, bzip2 or zstd, which triage copies but does not decompress. So is the number of web requests whose log line does not show clearly which client sent them. The exit code is 3 when there is a sign of compromise.
+Each item in `report.md` names the artifact and line it is based on. The report also lists the questions the bundle cannot answer because the host did not keep the evidence. Most of those come from Hostveil's forensic-readiness check (`hostveil scan --with forensic`), which triage runs if Hostveil is installed. A command that was not available or stopped part way and a log that could not be read are listed there too, including rotated logs compressed with xz, bzip2 or zstd, which triage copies but does not decompress. So is the number of web requests whose log line does not show clearly which client sent them, and for each log the number of lines that record a web request in a form triage cannot read. The exit code is 3 when there is a sign of compromise.
 
 ## Working with a bundle
 

@@ -193,6 +193,13 @@ func olderSetuid(base, curr *bundle, gap DiffGap) func(string) bool {
 		return func(string) bool { return false }
 	}
 	owners, rows := packageOwnerMap(curr), parseSetuid(curr)
+	if mergedUsr(rows) {
+		for p := range rows {
+			if alias := unmergedPath(p); alias != "" && modified[alias] {
+				modified[p] = true
+			}
+		}
+	}
 	started := base.m.StartedUTC.Truncate(time.Second) // a listing has whole seconds
 	return func(p string) bool {
 		owner, ctime := owners[p], rows[p]
@@ -201,16 +208,27 @@ func olderSetuid(base, curr *bundle, gap DiffGap) func(string) bool {
 	}
 }
 
+// mergedUsr reports whether /bin and /sbin are links into /usr, where a package
+// may have recorded /usr/bin/su as /bin/su. The setuid walk does not follow
+// links, so a program listed under one of them is a file of its own.
+func mergedUsr(setuid map[string]time.Time) bool {
+	for p := range setuid {
+		if strings.HasPrefix(p, "/bin/") || strings.HasPrefix(p, "/sbin/") {
+			return false
+		}
+	}
+	return true
+}
+
 // verifyResults returns the files whose content or mode is not the package's,
 // or whose content could not be read ("?" in the third column). ok is false
-// when the check did not finish; dpkg exits with 2 when it gives up part way.
+// when the check did not finish.
 func verifyResults(b *bundle) (modified map[string]bool, ok bool) {
 	gaps, found := b.gapsIn("", "pkg-verify", "")
-	a, text, _ := b.one("pkg-verify")
-	if !found || len(gaps) > 0 ||
-		(len(a.Argv) > 0 && a.Argv[0] == "dpkg" && strings.HasPrefix(a.Error, "exit status 2")) {
+	if !found || len(gaps) > 0 {
 		return nil, false
 	}
+	_, text, _ := b.one("pkg-verify")
 	modified = map[string]bool{}
 	for _, l := range lines(text) {
 		if m := dpkgVerifyLine.FindStringSubmatch(l); m != nil && (strings.ContainsAny(m[1], "5M") || m[1][2] == '?') {

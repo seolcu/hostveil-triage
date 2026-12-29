@@ -10,6 +10,7 @@ import (
 	"fmt"
 	"os"
 	"path/filepath"
+	"slices"
 	"sort"
 	"strconv"
 	"strings"
@@ -292,10 +293,29 @@ func Printable(s string) string {
 }
 
 // ordinaryExit reports whether a command answered and exited non-zero, as
-// dpkg --verify does when a file differs. Without output, or without an exit
+// rpm -Va does when a file differs. Without output, or without an exit
 // status (a timeout, a missing tool), the question was not answered.
 func ordinaryExit(a Artifact) bool {
-	return a.Kind == "command" && a.Size > 0 && strings.HasPrefix(a.Error, "exit status ")
+	return a.Kind == "command" && a.Size > 0 && strings.HasPrefix(a.Error, "exit status ") && !verifyGaveUp(a)
+}
+
+// verifyGaveUp reports whether a package check stopped part way. dpkg exits
+// with 2 then, and with 0 or 1 after a full check. rpm exits the same either
+// way, but prints an error, as it also does for a package's own %verify script.
+func verifyGaveUp(a Artifact) bool {
+	if a.Name != "pkg-verify" || len(a.Argv) == 0 {
+		return false
+	}
+	status, stderr, _ := strings.Cut(strings.TrimPrefix(a.Error, "exit status "), ": ")
+	switch a.Argv[0] {
+	case "dpkg":
+		return status != "1"
+	case "rpm":
+		return slices.ContainsFunc(strings.Split(stderr, "error: ")[1:], func(e string) bool {
+			return !strings.HasPrefix(e, "%verify(")
+		})
+	}
+	return false
 }
 
 func oneLine(s string) string {

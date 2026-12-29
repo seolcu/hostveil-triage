@@ -259,9 +259,9 @@ func TestAccessLinesKeepTheirAddress(t *testing.T) {
 		`203.0.113.9 - - [20/Oct/2026:10:00:00.239 +0000]` + req:   "203.0.113.9",
 		`203.0.113.9 - a b [20/Oct/2026:10:00:00,239 +0000]` + req: "203.0.113.9",
 		`::1 - a [b [20/Oct/2026:8:00:00 +0000]` + req:             "-",
-		// Formats that are not read, so that no wrong address is taken.
-		`ex.com 203.0.113.9 - -` + at + req:        "",
-		`203.0.113.9, 198.51.100.2 - -` + at + req: "",
+		// Read without an address, so that no wrong one is taken.
+		`ex.com 203.0.113.9 - -` + at + req:        "-",
+		`203.0.113.9, 198.51.100.2 - -` + at + req: "-",
 	} {
 		res := analyzeFiles(t, []Artifact{{Name: "web-log", Path: "a/access.log", Source: "/var/log/nginx/access.log"}},
 			map[string]string{"a/access.log": line + "\n"})
@@ -376,10 +376,10 @@ func TestAUserNameWithASpaceIsReadBesideAnIdent(t *testing.T) {
 		`203.0.113.9 bob - b`:                "-",
 		`10.0.0.1 203.0.113.9 - -`:           "-",
 		`10.0.0.1 203.0.113.9, 10.0.0.2 - -`: "-",
-		// Read as before, or still not read.
-		`::1:443 203.0.113.9 - a`:       "203.0.113.9",
-		`ex.com 203.0.113.9 - -`:        "",
-		`203.0.113.9, 198.51.100.2 - -`: "",
+		`ex.com 203.0.113.9 - -`:             "-",
+		`203.0.113.9, 198.51.100.2 - -`:      "-",
+		// Read as before.
+		`::1:443 203.0.113.9 - a`: "203.0.113.9",
 	} {
 		res := webResult(t, start+rest)
 		if ip := requestAddress(res); ip != want {

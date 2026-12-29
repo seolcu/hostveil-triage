@@ -45,6 +45,8 @@ type Evidence struct {
 	Artifact string `json:"artifact"`
 	Line     int    `json:"line,omitempty"`
 	Text     string `json:"text"`
+
+	noClient bool // the line does not show who sent the request it records
 }
 
 // Indicator is one conclusion with the evidence behind it.

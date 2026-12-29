@@ -17,6 +17,7 @@ import (
 	"path"
 	"path/filepath"
 	"regexp"
+	"slices"
 	"sort"
 	"strconv"
 	"strings"
@@ -123,9 +124,8 @@ func validateArtifactPath(absDir, realDir, rel string) (string, error) {
 func (b *bundle) all(name string) []Artifact {
 	var out []Artifact
 	for _, a := range b.m.Artifacts {
-		// A failed artifact that holds output is read too: dpkg --verify exits
-		// non-zero when a file differs, and a partial readiness check still has
-		// findings.
+		// A failed artifact that holds output is read too: rpm -Va exits non-zero
+		// when a file differs, and a partial readiness check still has findings.
 		if a.Name == name && (a.Error == "" || a.Size > 0) {
 			out = append(out, a)
 		}
@@ -852,7 +852,12 @@ var (
 	// The client picks the user name, so it may hold spaces and brackets. A
 	// quote in it is logged escaped, so only a real time comes before a bare one.
 	spacedUserLine = regexp.MustCompile(`^(?:\S+:\d+ )?(\S+) - .*? \[(\d{2}/\w{3}/\d{4}:\d{2}:\d{2}:\d{2}(?:[.,]\d+)? [+-]\d{4})\] "(\S+) (\S+)[^"]*" (\d{3}) `)
-	hostPort       = regexp.MustCompile(`^\S+:\d+$`)
+	// The time as the server writes it. What a client sends has its quotes
+	// escaped, so only the real time comes before a bare one.
+	bareTime = regexp.MustCompile(`\[(\d{2}/\w{3}/\d{4}:\d{2}:\d{2}:\d{2}(?:[.,]\d+)? [+-]\d{4})\] "`)
+	// A request after that quote, with escaped quotes and any run of spaces.
+	looseRequest = regexp.MustCompile(`^ *((?:[^\s"\\]|\\\S)+) +((?:[^\s"\\]|\\\S)+)(?:[^"\\]|\\.)*" (\d{3})(?:\s|$)`)
+	hostPort     = regexp.MustCompile(`^\S+:\d+$`)
 	// In a log that puts a virtual host first, no line has only three fields
 	// before the time, and no client can make one.
 	ordinaryLine = regexp.MustCompile(`(?m)^\S+ \S+ \S+ \[\d{2}/\w{3}/\d{4}:[^\]\n]*\] "`)
@@ -914,6 +919,79 @@ func matchIdentLine(l string) []string {
 	return m
 }
 
+func timeBeforeRequest(l string) []int {
+	if !strings.Contains(l, `] "`) {
+		return nil // most lines of a container's output
+	}
+	return bareTime.FindStringSubmatchIndex(l)
+}
+
+// matchLooseLine reads a line matchAccessLine cannot, in a log whose time,
+// request and status are in the usual order. The client is the one an ordinary
+// request would have after the same start of the line, or else unknownClient: a
+// first field of X-Forwarded-For lists addresses the client made up.
+func matchLooseLine(l string) ([]string, time.Time) {
+	at := timeBeforeRequest(l)
+	if at == nil {
+		return nil, time.Time{}
+	}
+	r := looseRequest.FindStringSubmatch(l[at[1]:])
+	if r == nil {
+		return nil, time.Time{}
+	}
+	m := []string{l, unknownClient, l[at[2]:at[3]], r[1], r[2], r[3]}
+	if plain, _ := matchAccessLine(l[:at[1]] + `GET /" 200 `); plain != nil && plain[2] == m[2] {
+		m[1] = plain[1]
+	}
+	t, ok := accessTime(m)
+	if !ok {
+		return nil, time.Time{}
+	}
+	return m, t
+}
+
+var (
+	// What an access log writes for a connection without a request ("-" 408), and
+	// for a request without an answer. Neither has anything to judge.
+	notServed = regexp.MustCompile(`^(?:[^"\\]|\\.)*" (?:[013-9]\d{2}|[0-]\s[0-])(?:\s|$)`)
+
+	requestTime   = regexp.MustCompile(`\d{2}/[A-Z][a-z]{2}/\d{4}:\d{2}:\d{2}:\d{2}(?: [+-]\d{4})?`)
+	quotedRequest = regexp.MustCompile(`"[A-Za-z]+ +(?:[^"\\]|\\.)*HTTP/\d(?:\.\d)?\\?"`)
+	quotedStatus  = regexp.MustCompile(`" \d{3}(?:\s|$)`)
+	jsonStatus    = regexp.MustCompile(`"\w*[sS]tatus"\s*:\s*"?[1-5]\d{2}\b`)
+	nginxError    = regexp.MustCompile(`^\d{4}/\d{2}/\d{2} \d{2}:\d{2}:\d{2} \[\w+\] `)
+)
+
+// recordsRequest reports whether a line that was not read holds a web request
+// from the window. Container output is mostly other text, and so are error logs,
+// which quote requests too.
+func recordsRequest(l string, accessLog bool, since time.Time) bool {
+	if at := timeBeforeRequest(l); at != nil && notServed.MatchString(l[at[1]:]) {
+		return false
+	}
+	if times := requestTime.FindAllString(l, -1); times != nil && (strings.Contains(l, `"`) || strings.Contains(l, "HTTP/")) {
+		// A client can put an old time beside the real one.
+		return slices.ContainsFunc(times, func(s string) bool {
+			t, err := time.Parse("02/Jan/2006:15:04:05 -0700", s)
+			return err != nil || !t.Before(since)
+		})
+	}
+	if strings.HasPrefix(l, "{") && accessLog && jsonStatus.MatchString(l) {
+		return true
+	}
+	return strings.Contains(l, "HTTP/") && quotedRequest.MatchString(l) && !nginxError.MatchString(l)
+}
+
+// cutLine reports whether a line lost its end because the log was copied while
+// it was being written, or its start because the log was shortened.
+func cutLine(l string, first, unterminated bool) bool {
+	if unterminated && !quotedStatus.MatchString(l) {
+		return true
+	}
+	start, _, _ := strings.Cut(l, `"`)
+	return first && strings.Contains(start, "]") && !strings.Contains(start, "[")
+}
+
 // unknownClient marks a request whose line does not say which field is the
 // client. Such requests are judged, but not counted by address.
 const unknownClient = ""
@@ -940,20 +1018,36 @@ func accessTime(m []string) (time.Time, bool) {
 
 type hit struct {
 	ip, method, path string
+	noClient         bool // ip is not known
 	status           int
 	reqSize          int64
 	t                time.Time
 	at               located
 }
 
-func (an *analysis) webHits() []hit {
-	var out []hit
+func (h hit) evidence() Evidence {
+	return Evidence{Artifact: h.at.art.Path, Line: h.at.line, Text: h.at.text, noClient: h.noClient}
+}
+
+// unreadLog counts the lines of one log that record requests in a form no
+// matcher reads.
+type unreadLog struct {
+	source string
+	lines  int
+}
+
+func (an *analysis) webHits() (out []hit, unread []unreadLog) {
 	sources := append(an.b.all("web-log"), an.b.all("container-log")...)
 	for _, a := range sources {
 		text := an.b.text(a)
 		clientFirst := sync.OnceValue(func() bool { return ordinaryLine.MatchString(text) })
-		for i, l := range lines(text) {
-			if jh, ok := parseJSONWebHit(l, a, i+1, an.since); ok {
+		missed := 0
+		all := lines(text)
+		for i, l := range all {
+			if jh, ok := parseJSONWebHit(l, a, i+1); ok {
+				if jh.t.Before(an.since) {
+					continue
+				}
 				if u, err := url.PathUnescape(jh.path); err == nil {
 					jh.path = u
 				}
@@ -961,7 +1055,17 @@ func (an *analysis) webHits() []hit {
 				continue
 			}
 			m, t := matchAccessLine(l)
-			if m == nil || t.Before(an.since) {
+			if m == nil {
+				m, t = matchLooseLine(l)
+			}
+			if m == nil {
+				unterminated := i == len(all)-1 && !strings.HasSuffix(text, "\n")
+				if recordsRequest(l, a.Name == "web-log", an.since) && !cutLine(l, i == 0, unterminated) {
+					missed++
+				}
+				continue
+			}
+			if t.Before(an.since) {
 				continue
 			}
 			if hostBeforeNoAddress(l, m) && !clientFirst() {
@@ -982,12 +1086,38 @@ func (an *analysis) webHits() []hit {
 				at:      located{a, i + 1, l, t.UTC()},
 			})
 		}
+		if missed > 0 {
+			src := a.Source
+			if src == "" {
+				src = a.Path
+			}
+			unread = append(unread, unreadLog{src, missed})
+		}
 	}
-	return out
+	return out, unread
+}
+
+// unreadRequests names the logs and counts their lines. The lines themselves are
+// not quoted, because a client chose most of their text.
+func (an *analysis) unreadRequests(logs []unreadLog) {
+	if len(logs) == 0 {
+		return
+	}
+	var parts []string
+	for _, u := range logs[:min(10, len(logs))] {
+		parts = append(parts, fmt.Sprintf("%s (%d)", u.source, u.lines))
+	}
+	more := ""
+	if n := len(logs) - len(parts); n > 0 {
+		more = fmt.Sprintf("; and %d more", n)
+	}
+	an.res.Gaps = append(an.res.Gaps, Gap{Question: "Which web requests are in the access log lines that could not be read?",
+		Reason: "These logs have lines that record a web request in a form triage does not read, with the number of lines: " + strings.Join(parts, "; ") + more + "."})
 }
 
 func (an *analysis) web() {
-	hits := an.webHits()
+	hits, unread := an.webHits()
+	an.unreadRequests(unread)
 	if len(hits) == 0 {
 		return
 	}
@@ -999,7 +1129,7 @@ func (an *analysis) web() {
 		counted := h.ip != unknownClient
 		if !counted {
 			unknown++
-			h.ip = "-"
+			h.ip, h.noClient = "-", true
 		}
 		if counted && h.status >= 400 && h.status < 500 {
 			errs[h.ip]++
@@ -1053,7 +1183,7 @@ func (an *analysis) web() {
 	if len(probeHits) > 0 {
 		var ev []Evidence
 		for _, h := range probeHits {
-			ev = append(ev, Evidence{Artifact: h.at.art.Path, Line: h.at.line, Text: h.at.text})
+			ev = append(ev, h.evidence())
 			an.event(h.t, "web", fmt.Sprintf("probe answered %d: %s %s from %s", h.status, h.method, h.path, h.ip), h.at.art.Path)
 		}
 		an.add(Indicator{ID: "web.probe-answered", Verdict: Suspicious,
@@ -1065,7 +1195,7 @@ func (an *analysis) web() {
 	if len(uploads) > 0 {
 		var ev []Evidence
 		for _, h := range uploads {
-			ev = append(ev, Evidence{Artifact: h.at.art.Path, Line: h.at.line, Text: h.at.text})
+			ev = append(ev, h.evidence())
 			an.event(h.t, "web", fmt.Sprintf("script in an upload directory answered %d: %s %s from %s", h.status, h.method, h.path, h.ip), h.at.art.Path)
 		}
 		an.add(Indicator{ID: "web.script-in-upload-dir", Verdict: Compromise,
@@ -1077,7 +1207,7 @@ func (an *analysis) web() {
 	if len(largeReqs) > 0 {
 		var ev []Evidence
 		for _, h := range largeReqs {
-			ev = append(ev, Evidence{Artifact: h.at.art.Path, Line: h.at.line, Text: h.at.text})
+			ev = append(ev, h.evidence())
 			an.event(h.t, "web", fmt.Sprintf("large %s (%d bytes) to %s answered %d from %s", h.method, h.reqSize, h.path, h.status, h.ip), h.at.art.Path)
 		}
 		an.add(Indicator{
@@ -1541,9 +1671,8 @@ func (an *analysis) collection() {
 			logs = append(logs, src+" ("+reason+")")
 			continue
 		}
-		// dpkg --verify exits non-zero when it lists a changed file, so there
-		// output means it gave its answer.
-		if !ok || seen[q] || (a.Size > 0 && a.Name == "pkg-verify" && an.b.unread[a.Path] == "") {
+		// The package check exits non-zero when it lists a changed file.
+		if !ok || seen[q] || (a.Name == "pkg-verify" && ordinaryExit(a) && an.b.unread[a.Path] == "") {
 			continue
 		}
 		seen[q] = true

@@ -155,12 +155,18 @@ func TestDiffDoesNotReportOlderPackagedSetuidThatThePartialBaselineMissed(t *tes
 // with a bundle that lists one more packaged program, older than the baseline.
 func partialSetuid(t *testing.T, reason, roots, program string, verify *diffArt) *DiffResult {
 	t.Helper()
+	return partialSetuidRows(t, reason, roots, program, "", verify)
+}
+
+// partialSetuidRows adds more rows to the listing of the current bundle.
+func partialSetuidRows(t *testing.T, reason, roots, program, rows string, verify *diffArt) *DiffResult {
+	t.Helper()
 	baseline := time.Date(2026, 12, 1, 0, 0, 0, 0, time.UTC)
 	chsh := suidRow("/usr/bin/chsh", beforeBaseline)
 	listing := suidListing(reason, chsh)
 	listing.a.Source = roots
 	change := map[string]diffArt{
-		"suid":      suidListing("", chsh, suidRow(program, beforeBaseline)),
+		"suid":      suidListing("", chsh, suidRow(program, beforeBaseline), rows),
 		"pkg-owner": {Artifact{Kind: "command"}, program + "\tutil-linux\n"},
 	}
 	var drop []string

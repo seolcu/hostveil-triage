@@ -83,11 +83,16 @@ func (an *analysis) correlate() {
 
 	for _, in := range an.res.Indicators {
 		// Gather searchable text from detail and evidence snippets.
-		var sb strings.Builder
+		// A line that does not show who sent the request names no source IP.
+		var sb, unsent strings.Builder
 		sb.WriteString(in.Detail)
 		for _, ev := range in.Evidence {
-			sb.WriteByte('\n')
-			sb.WriteString(ev.Text)
+			to := &sb
+			if ev.noClient {
+				to = &unsent
+			}
+			to.WriteByte('\n')
+			to.WriteString(ev.Text)
 		}
 		blob := sb.String()
 
@@ -104,7 +109,7 @@ func (an *analysis) correlate() {
 
 		// 2. Accounts (from /home/<user>/ paths, web-server account indicators, or explicit mentions)
 		seenUser := map[string]bool{}
-		for _, m := range homeUserRe.FindAllStringSubmatch(blob, -1) {
+		for _, m := range homeUserRe.FindAllStringSubmatch(blob+unsent.String(), -1) {
 			if knownUsers[m[1]] && !seenUser[m[1]] {
 				seenUser[m[1]] = true
 				touch("account", m[1], in)
