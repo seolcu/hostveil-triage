@@ -23,6 +23,9 @@ type CommandRunner interface {
 	// RunCombined is Run with stderr in the returned output, in the order the
 	// command wrote them.
 	RunCombined(ctx context.Context, name string, args ...string) ([]byte, error)
+	// RunStderr is Run that also returns what the command wrote to stderr,
+	// whatever its exit status. cut reports that only the start was kept.
+	RunStderr(ctx context.Context, name string, args ...string) (stdout, stderr []byte, cut bool, err error)
 	// LookPath returns the path of a binary, or an error if there is none.
 	LookPath(name string) (string, error)
 }
@@ -37,7 +40,7 @@ type DefaultRunner struct {
 const (
 	defaultTimeout   = 30 * time.Second
 	defaultMaxOutput = 128 << 20
-	maxStderrBytes   = 64 << 10
+	maxStderrBytes   = 1 << 20
 	maxStderr        = 200 // runes of stderr kept in an error
 
 	// waitDelay bounds the wait for a pipe that a grandchild still holds open
@@ -50,15 +53,22 @@ const (
 // LC_ALL is pinned to C because the analysis matches English words in command
 // output, and sudo keeps the operator's locale.
 func (r DefaultRunner) Run(ctx context.Context, name string, args ...string) ([]byte, error) {
-	return r.run(ctx, false, name, args...)
+	out, _, _, err := r.run(ctx, false, name, args...)
+	return out, err
 }
 
 // RunCombined executes the command as Run does.
 func (r DefaultRunner) RunCombined(ctx context.Context, name string, args ...string) ([]byte, error) {
-	return r.run(ctx, true, name, args...)
+	out, _, _, err := r.run(ctx, true, name, args...)
+	return out, err
 }
 
-func (r DefaultRunner) run(ctx context.Context, combined bool, name string, args ...string) ([]byte, error) {
+// RunStderr executes the command as Run does.
+func (r DefaultRunner) RunStderr(ctx context.Context, name string, args ...string) ([]byte, []byte, bool, error) {
+	return r.run(ctx, false, name, args...)
+}
+
+func (r DefaultRunner) run(ctx context.Context, combined bool, name string, args ...string) ([]byte, []byte, bool, error) {
 	limit := r.Timeout
 	if limit <= 0 {
 		limit = defaultTimeout
@@ -91,9 +101,9 @@ func (r DefaultRunner) run(ctx context.Context, combined bool, name string, args
 	err := cmd.Run()
 	// Partial output could parse as a smaller, wrong answer.
 	if stdout.overflow {
-		return nil, fmt.Errorf("%s produced more than %d bytes of output and was not read", name, maxOut)
+		return nil, nil, false, fmt.Errorf("%s produced more than %d bytes of output and was not read", name, maxOut)
 	}
-	return stdout.buf, describe(ctx, name, limit, withStderr(err, stderr.buf))
+	return stdout.buf, stderr.buf, stderr.overflow, describe(ctx, name, limit, withStderr(err, stderr.buf))
 }
 
 // capped keeps the first limit bytes and remembers whether more arrived. It

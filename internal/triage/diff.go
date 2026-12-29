@@ -316,8 +316,8 @@ func (b *bundle) gapsIn(side, name, category string) (out []DiffGap, found bool)
 		found = true
 		reason := a.Error
 		switch {
-		case name == "pkg-verify" && ordinaryExit(a):
-			reason = "" // it exits non-zero when it lists a changed file
+		case name == "pkg-verify":
+			reason = b.verifyIncomplete(a) // it exits non-zero when it lists a changed file
 		case name == "container-ps" && strings.HasPrefix(reason, containersCapped):
 			reason = "" // the listing itself names every container
 		}

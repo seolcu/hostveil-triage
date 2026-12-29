@@ -53,6 +53,12 @@ func (r *Runner) RunCombined(ctx context.Context, name string, args ...string) (
 	return r.Run(ctx, name, args...)
 }
 
+// RunStderr answers from the same script as Run, with nothing on stderr.
+func (r *Runner) RunStderr(ctx context.Context, name string, args ...string) ([]byte, []byte, bool, error) {
+	out, err := r.Run(ctx, name, args...)
+	return out, nil, false, err
+}
+
 // ExitStatus is an error carrying an exit status, as a failed command's does.
 type ExitStatus int
 

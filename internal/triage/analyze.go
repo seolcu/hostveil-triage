@@ -951,6 +951,45 @@ func matchLooseLine(l string) ([]string, time.Time) {
 }
 
 var (
+	// The end of a quoted field, a status, and at once a quoted request with its
+	// protocol. Referer comes after a size in the usual formats.
+	statusThenRequest = regexp.MustCompile(`^" \d{3} "[A-Z]+ +(?:[^"\\]|\\.)*HTTP/\d(?:\.\d)?"(?:\s|$)`)
+	endsWithProtocol  = regexp.MustCompile(` HTTP/\d(?:\.\d)?$`)
+)
+
+// userAgentBeforeStatus reports whether the field read as the request is not
+// one: the format puts the User-Agent there and the request after the status. A
+// request without a protocol has no headers, so it cannot send a Referer that
+// looks like that.
+func userAgentBeforeStatus(l, status string) bool {
+	// A usual line has a size here, and stops at this.
+	if !strings.Contains(l, `" `+status+` "`) {
+		return false
+	}
+	at := timeBeforeRequest(l)
+	if at == nil {
+		return false
+	}
+	rest := l[at[1]:]
+	end := 0
+	for end < len(rest) && rest[end] != '"' {
+		if rest[end] == '\\' {
+			end++
+		}
+		end++
+	}
+	if end >= len(rest) {
+		return false
+	}
+	// Only the end of the field is matched, however long it is.
+	field := strings.TrimRight(rest[:end], " ")
+	if endsWithProtocol.MatchString(field[max(0, len(field)-len(" HTTP/1.1")):]) {
+		return false
+	}
+	return statusThenRequest.MatchString(rest[end:])
+}
+
+var (
 	// What an access log writes for a connection without a request ("-" 408), and
 	// for a request without an answer. Neither has anything to judge.
 	notServed = regexp.MustCompile(`^(?:[^"\\]|\\.)*" (?:[013-9]\d{2}|[0-]\s[0-])(?:\s|$)`)
@@ -1057,6 +1096,9 @@ func (an *analysis) webHits() (out []hit, unread []unreadLog) {
 			m, t := matchAccessLine(l)
 			if m == nil {
 				m, t = matchLooseLine(l)
+			}
+			if m != nil && userAgentBeforeStatus(l, m[5]) {
+				m = nil // counted below as a line that was not read
 			}
 			if m == nil {
 				unterminated := i == len(all)-1 && !strings.HasSuffix(text, "\n")
@@ -1657,6 +1699,11 @@ func (an *analysis) collection() {
 		if reason == "" {
 			reason = an.b.unread[a.Path]
 		}
+		// The package check exits non-zero when it lists a changed file, and
+		// can exit 0 having skipped some.
+		if a.Name == "pkg-verify" && an.b.unread[a.Path] == "" {
+			reason = an.b.verifyIncomplete(a)
+		}
 		if reason == "" {
 			continue
 		}
@@ -1671,8 +1718,7 @@ func (an *analysis) collection() {
 			logs = append(logs, src+" ("+reason+")")
 			continue
 		}
-		// The package check exits non-zero when it lists a changed file.
-		if !ok || seen[q] || (a.Name == "pkg-verify" && ordinaryExit(a) && an.b.unread[a.Path] == "") {
+		if !ok || seen[q] {
 			continue
 		}
 		seen[q] = true
