@@ -231,7 +231,7 @@ func (c *collector) command(ctx context.Context, phase int, name string, argv ..
 	defer cancel()
 	out, err := c.opts.Runner.Run(cctx, argv[0], argv[1:]...)
 	if err != nil {
-		// Kept with the output: dpkg --verify and last exit non-zero on
+		// Kept with the output: rpm -Va and last exit non-zero on
 		// ordinary answers, and grep-shaped tools exit 1 for "none".
 		a.Error = err.Error()
 	}

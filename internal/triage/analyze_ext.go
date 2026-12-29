@@ -570,7 +570,7 @@ type traefikLogLine struct {
 }
 
 // parseJSONWebHit parses Caddy or Traefik structured JSON HTTP access logs.
-func parseJSONWebHit(line string, a Artifact, lineNo int, since time.Time) (hit, bool) {
+func parseJSONWebHit(line string, a Artifact, lineNo int) (hit, bool) {
 	tLine := strings.TrimSpace(line)
 	if !strings.HasPrefix(tLine, "{") {
 		return hit{}, false
@@ -583,7 +583,7 @@ func parseJSONWebHit(line string, a Artifact, lineNo int, since time.Time) (hit,
 			cl.TS /= 1000
 		}
 		ts := time.Unix(int64(cl.TS), int64((cl.TS-float64(int64(cl.TS)))*1e9)).UTC()
-		if cl.TS == 0 || ts.Before(since) {
+		if cl.TS == 0 {
 			return hit{}, false
 		}
 		ip := cl.Request.ClientIP
@@ -612,7 +612,7 @@ func parseJSONWebHit(line string, a Artifact, lineNo int, since time.Time) (hit,
 			rawTime = tl.Time
 		}
 		ts, err := time.Parse(time.RFC3339Nano, rawTime)
-		if err != nil || ts.Before(since) {
+		if err != nil {
 			return hit{}, false
 		}
 		return hit{
