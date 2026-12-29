@@ -48,6 +48,9 @@ func TestARequestBeforeTheStatusIsStillRead(t *testing.T) {
 		`1.1.1.1 - -` + logAt + `"GET /uploads/x.php" 200 "-" "curl"`,
 		`1.1.1.1 - -` + logAt + `"GET /uploads/x.php" 200 "http://h/GET / HTTP/1.1" "-"`,
 		`1.1.1.1` + logAt + `"GET /uploads/x.php" 200 "\"GET / HTTP/1.1"`,
+		// The quoted field after the status only starts like a request.
+		`1.1.1.1 - -` + logAt + `"GET /uploads/x.php" 200 "GET / x" "curl"`,
+		`1.1.1.1 - -` + logAt + `"GET /uploads/x.php" 200 "GET /a HTTP/1.1 x" "-"`,
 	} {
 		res := webResult(t, line+"\n")
 		if findIndicator(res, "web.script-in-upload-dir") == nil || gapReason(res, unreadQuestion) != "" || gapReason(res, twofoldQuestion) != "" {

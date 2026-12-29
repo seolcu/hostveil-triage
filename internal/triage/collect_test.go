@@ -203,7 +203,7 @@ func TestAFileNameCannotHideItsRowOrBorrowAnOwner(t *testing.T) {
 	}
 
 	h.r.Script("passwd: /usr/local/pass?d\n", "dpkg", "-S", "/usr/local/pass?d")
-	h.r.Fail(fmt.Errorf("%w: no path found matching pattern", platformtest.ExitStatus(1)), "dpkg", "-S", `/usr/local/pass\?d`)
+	h.r.Fail(fmt.Errorf(`%w: dpkg-query: no path found matching pattern /usr/local/pass\?d`, platformtest.ExitStatus(1)), "dpkg", "-S", `/usr/local/pass\?d`)
 	c.packageOwners(context.Background(), 2, []string{"/usr/local/pass?d"})
 	data, err = os.ReadFile(filepath.Join(c.out, c.pathOf("pkg-owner")))
 	if err != nil {

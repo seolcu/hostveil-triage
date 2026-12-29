@@ -53,10 +53,18 @@ func (r *Runner) RunCombined(ctx context.Context, name string, args ...string) (
 	return r.Run(ctx, name, args...)
 }
 
-// RunStderr answers from the same script as Run, with nothing on stderr.
+// RunStderr answers from the same script as Run. What a scripted error says after
+// its exit status is what the command wrote to stderr.
 func (r *Runner) RunStderr(ctx context.Context, name string, args ...string) ([]byte, []byte, bool, error) {
 	out, err := r.Run(ctx, name, args...)
-	return out, nil, false, err
+	var stderr []byte
+	var status ExitStatus
+	if errors.As(err, &status) {
+		if _, text, ok := strings.Cut(err.Error(), status.Error()+": "); ok {
+			stderr = []byte(text + "\n")
+		}
+	}
+	return out, stderr, false, err
 }
 
 // ExitStatus is an error carrying an exit status, as a failed command's does.

@@ -216,13 +216,52 @@ func TestTheLastErrorIsKept(t *testing.T) {
 			t.Errorf("gap = %q", got)
 		}
 	}
-	stored, _ := filepath.Glob(filepath.Join(dir, "artifacts", "*pkg-verify-stderr*"))
+	stored, err := filepath.Glob(filepath.Join(dir, "artifacts", "*pkg-verify-stderr*"))
+	if err != nil || len(stored) != 1 {
+		t.Fatalf("stored = %v, %v", stored, err)
+	}
 	text, err := os.ReadFile(stored[0])
 	if err != nil {
 		t.Fatal(err)
 	}
 	if got := lines(string(text)); len(got) > maxUnchecked+2 || !slices.Contains(got, real) || !slices.Contains(got, "and 11 more lines") {
 		t.Errorf("stored = %q", got)
+	}
+}
+
+// The error that ended the check is quoted also when it was printed before.
+func TestALastErrorThatRepeatsAnEarlierOneIsKept(t *testing.T) {
+	harmless := func(from, to int) (s string) {
+		for i := from; i < to; i++ {
+			s += fmt.Sprintf("error: harmless %d\n", i)
+		}
+		return s
+	}
+	const real = "error: rpmdb: real failure"
+	for name, stderr := range map[string]string{
+		"many between": harmless(0, 22) + real + "\n" + harmless(30, 33) + real + "\n",
+		"first":        real + "\n" + harmless(0, 40) + real + "\n",
+		"few":          harmless(0, 2) + real + "\n" + harmless(2, 4) + real + "\n",
+		"only one":     real + "\n" + real + "\n",
+	} {
+		dir := packageCheck(t, "rpm", changedFile, stderr, 0)
+		analyzed, compared, _ := packageGaps(t, dir)
+		for _, got := range []string{analyzed, compared} {
+			if !strings.HasSuffix(strings.TrimSuffix(got, "."), "`"+real+"`") || strings.Count(got, real) != 1 {
+				t.Errorf("%s: gap = %q", name, got)
+			}
+		}
+		stored, err := filepath.Glob(filepath.Join(dir, "artifacts", "*pkg-verify-stderr*"))
+		if err != nil || len(stored) != 1 {
+			t.Fatalf("%s: stored = %v, %v", name, stored, err)
+		}
+		text, err := os.ReadFile(stored[0])
+		if err != nil {
+			t.Fatal(err)
+		}
+		if got := lines(string(text)); len(got) > maxUnchecked+1 || got[len(got)-1] != real {
+			t.Errorf("%s: stored = %q", name, got)
+		}
 	}
 }
 

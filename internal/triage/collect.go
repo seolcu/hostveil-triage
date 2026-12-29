@@ -843,15 +843,15 @@ func (c *collector) packageOwners(ctx context.Context, phase int, paths []string
 		}
 		cctx, cancel := context.WithTimeout(ctx, time.Minute)
 		defer cancel()
-		out, err := c.opts.Runner.Run(cctx, tool[0], append(tool[1:], p)...)
+		out, stderr, cut, err := c.opts.Runner.RunStderr(cctx, tool[0], append(tool[1:], p)...)
+		if isNotOwned(tool[0], p, out, stderr, cut, err) {
+			return "-", nil
+		}
 		if err != nil {
-			if isNotOwned(tool[0], out, err) {
-				return "-", nil
-			}
 			return "", err
 		}
 		owner := strings.TrimSpace(string(out))
-		if owner == "" || isNotOwned(tool[0], out, nil) {
+		if owner == "" {
 			return "-", nil
 		}
 		if tool[0] == "dpkg" {
@@ -889,23 +889,24 @@ func (c *collector) packageOwners(ctx context.Context, phase int, paths []string
 // /usr/bin/pass?d would be answered with the owner of passwd.
 var dpkgLiteral = strings.NewReplacer(`\`, `\\`, "*", `\*`, "?", `\?`, "[", `\[`)
 
-func isNotOwned(tool string, out []byte, err error) bool {
-	if err == nil {
-		return strings.Contains(strings.ToLower(string(out)), "not owned")
-	}
-	code, ok := platform.ExitCode(err)
-	if !ok || code != 1 {
+// isNotOwned reports whether the tool answered that no package owns p, which is
+// the path as it was asked for. The answer must end the output and name p, so a
+// file name that quotes such an answer is not one.
+func isNotOwned(tool, p string, out, stderr []byte, cut bool, err error) bool {
+	code, exited := platform.ExitCode(err)
+	if err != nil && (!exited || code != 1) {
 		return false
 	}
-	msg := strings.ToLower(string(out) + " " + err.Error())
-	switch tool {
-	case "dpkg":
-		return strings.Contains(msg, "no path found matching pattern")
-	case "rpm":
-		return strings.Contains(msg, "not owned by any package")
-	default:
-		return false
+	if tool == "rpm" {
+		answer := "file " + p + " is not owned by any package\n"
+		return strings.HasSuffix(string(out), answer) || strings.HasSuffix(string(stderr), answer)
 	}
+	// dpkg warns of every missing file list first, which can push the answer past
+	// what is kept. It exits with 1 only for this answer, and with 2 on an error.
+	if cut {
+		return err != nil && strings.HasPrefix(string(stderr), "dpkg-query: warning: ")
+	}
+	return strings.HasSuffix(string(stderr), "no path found matching pattern "+p+"\n")
 }
 
 func unmergedPath(p string) string {
