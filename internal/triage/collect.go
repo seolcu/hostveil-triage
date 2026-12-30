@@ -1023,8 +1023,8 @@ const (
 // under another name by a diversion. A file it cannot compare has no answer,
 // which leaves the ones after it to be asked for.
 func (c *collector) movedByDiversion(ctx context.Context, p, from string) (bool, error) {
-	start := time.Now()
-	defer func() { c.divertedTime += time.Since(start) }()
+	start := c.opts.Now()
+	defer func() { c.divertedTime += c.opts.Now().Sub(start) }()
 	cctx, cancel := context.WithTimeout(ctx, maxDivertedTime-c.divertedTime)
 	defer cancel()
 	moved, err := c.compareDiverted(cctx, p, from)
@@ -1069,7 +1069,7 @@ func (c *collector) compareDiverted(ctx context.Context, p, from string) (bool, 
 				unread = noAnswer("the checksums of " + pkg + " could not be read: " + err.Error())
 			}
 			for _, l := range strings.Split(sums, "\n") {
-				if sum, ok := strings.CutSuffix(l, "  "+strings.TrimPrefix(name, "/")); ok {
+				if sum, path, ok := strings.Cut(l, "  "); ok && dpkgPath(path) == dpkgPath(name) {
 					recorded = append(recorded, sum)
 				}
 			}
@@ -1085,6 +1085,15 @@ func (c *collector) compareDiverted(ctx context.Context, p, from string) (bool, 
 		}
 	}
 	return false, unread
+}
+
+// dpkgPath is a path as dpkg compares it: a package can write /usr/bin/su in its
+// md5sums as usr/bin/su, ./usr/bin/su or /usr/bin/su.
+func dpkgPath(p string) string {
+	for strings.HasPrefix(p, "/") || strings.HasPrefix(p, "./") {
+		p = p[1:]
+	}
+	return strings.TrimSuffix(p, "/")
 }
 
 // dpkgSums is the md5sums file of a package, and why it may lack lines.

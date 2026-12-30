@@ -10,6 +10,7 @@ import (
 	"slices"
 	"strings"
 	"testing"
+	"time"
 
 	"github.com/seolcu/hostveil-triage/internal/platform/platformtest"
 )
@@ -236,8 +237,11 @@ func TestADivertedPackagedProgramIsNotReported(t *testing.T) {
 		"by package": {"diversion by dash", diverted("diversion by dash", su, moved, "util-linux") + checksums("util-linux", emptySum+"  usr/bin/su\\n")},
 		"two owners": {"diversion by b", diverted("diversion by b", su, moved, "b, util-linux:arm64") +
 			checksums("b", otherSum+"  usr/bin/su\\n") + checksums("util-linux:arm64", emptySum+"  usr/bin/su\\n")},
-		"shipped at /bin":  {"local diversion", diverted("local diversion", su, moved, "") + merged + checksums("util-linux", emptySum+"  bin/su\\n")},
-		"diverted at /bin": {"local diversion", diverted("local diversion", "/bin/su", "/bin/su.distrib", "") + split + checksums("util-linux", emptySum+"  usr/bin/su\\n")},
+		"checksum of ./":    {"local diversion", diverted("local diversion", su, moved, "util-linux") + checksums("util-linux", emptySum+"  ./usr/bin/su\\n")},
+		"checksum of /":     {"local diversion", diverted("local diversion", su, moved, "util-linux") + checksums("util-linux", emptySum+"  /usr/bin/su\\n")},
+		"checksum of .//./": {"local diversion", diverted("local diversion", su, moved, "util-linux") + checksums("util-linux", emptySum+"  .//./usr/bin/su\\n")},
+		"shipped at /bin":   {"local diversion", diverted("local diversion", su, moved, "") + merged + checksums("util-linux", emptySum+"  bin/su\\n")},
+		"diverted at /bin":  {"local diversion", diverted("local diversion", "/bin/su", "/bin/su.distrib", "") + split + checksums("util-linux", emptySum+"  usr/bin/su\\n")},
 	} {
 		dir, owners, failed := packageOwnersOf(t, "dpkg", fmt.Sprintf(dpkgWarns, 2)+tc.script+dpkgNone, su, moved)
 		want := map[string]string{su: tc.by + " from", moved: tc.by + " from"}
@@ -362,14 +366,18 @@ func TestDivertedFilesShareTheirTime(t *testing.T) {
 	if a := c.artifacts[len(c.artifacts)-1]; a.Error != "" || asked != 1 {
 		t.Errorf("asked %d times, artifact = %+v", asked, a)
 	}
-	c.divertedTime = maxDivertedTime
+
+	// The first file takes all of it on this clock, and is still answered for.
+	now := testNow
+	c = divertedCollector(t, func() { now = now.Add(maxDivertedTime) }, paths...)
+	c.opts.Now = func() time.Time { return now }
 	c.packageOwners(context.Background(), 2, paths)
 	a := c.artifacts[len(c.artifacts)-1]
 	data, err := os.ReadFile(filepath.Join(c.out, a.Path))
 	if err != nil {
 		t.Fatal(err)
 	}
-	if string(data) != "/srv/zz\t-\n" || strings.Count(a.Error, "took too long") != 2 {
+	if string(data) != "/srv/moved1\tlocal diversion from\n/srv/zz\t-\n" || !strings.HasPrefix(a.Error, "/srv/moved2: ") || !strings.HasSuffix(a.Error, " took too long") {
 		t.Errorf("owners = %q, error = %q", data, a.Error)
 	}
 }
