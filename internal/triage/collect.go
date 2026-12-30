@@ -9,13 +9,13 @@ import (
 	"encoding/hex"
 	"errors"
 	"fmt"
-	"hash"
 	"io"
 	"io/fs"
 	"os"
 	"path"
 	"path/filepath"
 	"regexp"
+	"slices"
 	"sort"
 	"strconv"
 	"strings"
@@ -68,6 +68,9 @@ type collector struct {
 	seq       int
 	artifacts []Artifact
 	psAt      time.Time // when ps was started; see procExe
+
+	divertedTime time.Duration       // spent in movedByDiversion
+	checksums    map[string]dpkgSums // by package; see dpkgChecksums
 }
 
 // Collect gathers the evidence bundle. It returns the manifest it wrote.
@@ -1009,15 +1012,43 @@ func (c *collector) dpkgSearch(ctx context.Context, p string) (dpkgFound, error)
 	return f, nil
 }
 
+// Bounds on comparing the setuid files that diversions name: the size of one, far
+// above any packaged setuid program, and the time for all of them together.
+const (
+	maxDivertedFile = 256 << 20
+	maxDivertedTime = 2 * time.Minute
+)
+
 // movedByDiversion reports whether p is the file a package has at from, kept
-// under another name by a diversion. dpkg --verify says nothing about a diverted
-// file, so a setuid program must match the checksum the package recorded.
+// under another name by a diversion. A file it cannot compare has no answer,
+// which leaves the ones after it to be asked for.
 func (c *collector) movedByDiversion(ctx context.Context, p, from string) (bool, error) {
+	start := time.Now()
+	defer func() { c.divertedTime += time.Since(start) }()
+	cctx, cancel := context.WithTimeout(ctx, maxDivertedTime-c.divertedTime)
+	defer cancel()
+	moved, err := c.compareDiverted(cctx, p, from)
+	switch {
+	case err == nil:
+		return moved, nil
+	case ctx.Err() != nil:
+		return false, ctx.Err()
+	case cctx.Err() != nil:
+		return false, noAnswer("comparing the files that diversions moved took too long")
+	}
+	return false, err
+}
+
+// compareDiverted does so by the checksum the package recorded, because
+// dpkg --verify says nothing about a diverted file. dpkg does not record that a
+// program was setuid, so a setuid copy of any packaged program also passes.
+func (c *collector) compareDiverted(ctx context.Context, p, from string) (bool, error) {
 	info, err := os.Lstat(c.host(p))
 	if err != nil {
 		return false, noAnswer(reason(err))
 	}
-	sum := ""
+	var recorded []string
+	var unread error
 	for _, name := range []string{from, unmergedPath(from), "/usr" + from} {
 		if name == "" {
 			continue
@@ -1032,32 +1063,95 @@ func (c *collector) movedByDiversion(ctx context.Context, p, from string) (bool,
 		if info.Mode()&fs.ModeSetuid == 0 {
 			return true, nil
 		}
-		if sum == "" {
-			if sum, err = sumFile(c.host(p), md5.New()); err != nil { //nolint:gosec // G401: the checksum dpkg records
-				return false, noAnswer(reason(err))
-			}
-		}
 		for _, pkg := range strings.Split(found.packages, ", ") {
 			sums, err := c.dpkgChecksums(ctx, pkg)
 			if err != nil {
-				return false, err
+				unread = noAnswer("the checksums of " + pkg + " could not be read: " + err.Error())
 			}
-			if strings.Contains("\n"+sums, "\n"+sum+"  "+strings.TrimPrefix(name, "/")+"\n") {
-				return true, nil
+			for _, l := range strings.Split(sums, "\n") {
+				if sum, ok := strings.CutSuffix(l, "  "+strings.TrimPrefix(name, "/")); ok {
+					recorded = append(recorded, sum)
+				}
 			}
 		}
 	}
-	return false, nil
+	if len(recorded) > 0 {
+		sum, err := md5File(ctx, c.host(p), maxDivertedFile)
+		if err != nil {
+			return false, noAnswer(reason(err))
+		}
+		if slices.Contains(recorded, sum) {
+			return true, nil
+		}
+	}
+	return false, unread
+}
+
+// dpkgSums is the md5sums file of a package, and why it may lack lines.
+type dpkgSums struct {
+	text string
+	err  error
 }
 
 // dpkgChecksums returns the md5sums file of an installed package, or "" when it
-// has none. dpkg writes one for every package that does not bring its own.
+// has none. dpkg writes one for every package that does not bring its own. Each
+// package is asked for once, so one that hangs costs its timeout once.
 func (c *collector) dpkgChecksums(ctx context.Context, pkg string) (string, error) {
+	if s, ok := c.checksums[pkg]; ok {
+		return s.text, s.err
+	}
 	out, stderr, _, err := c.askPackages(ctx, "dpkg-query", "--control-show", pkg, "md5sums")
 	if code, _ := platform.ExitCode(err); code == 2 && strings.HasSuffix(string(stderr), "control file 'md5sums' does not exist\n") {
-		return "", nil
+		err = nil
 	}
-	return string(out), err
+	s := dpkgSums{text: string(out), err: err}
+	if c.checksums == nil {
+		c.checksums = map[string]dpkgSums{}
+	}
+	c.checksums[pkg] = s
+	return s.text, s.err
+}
+
+// md5File returns the checksum dpkg records for a file. It opens like hashFile,
+// and stops at limit and when ctx ends.
+func md5File(ctx context.Context, p string, limit int64) (string, error) {
+	f, err := os.OpenFile(p, os.O_RDONLY|syscall.O_NOFOLLOW|syscall.O_NONBLOCK, 0) //nolint:gosec // a setuid file of the host, only read
+	if err != nil {
+		return "", err
+	}
+	defer func() { _ = f.Close() }()
+	fi, err := f.Stat()
+	if err != nil {
+		return "", err
+	}
+	if !fi.Mode().IsRegular() {
+		return "", errors.New("not a regular file")
+	}
+	if fi.Size() > limit {
+		return "", errTooLarge
+	}
+	h := md5.New() //nolint:gosec // G401: the checksum dpkg records
+	n, err := io.Copy(h, io.LimitReader(ctxReader{ctx, f}, limit+1))
+	if err != nil {
+		return "", err
+	}
+	if n > limit {
+		return "", errTooLarge
+	}
+	return hex.EncodeToString(h.Sum(nil)), nil
+}
+
+// ctxReader ends a long read when its context does.
+type ctxReader struct {
+	ctx context.Context
+	r   io.Reader
+}
+
+func (c ctxReader) Read(b []byte) (int, error) {
+	if err := c.ctx.Err(); err != nil {
+		return 0, err
+	}
+	return c.r.Read(b)
 }
 
 // dpkgLiteral escapes the wildcards of dpkg -S. Without it a file named
@@ -1133,9 +1227,7 @@ func (c *collector) verify(ctx context.Context, phase int, argv ...string) {
 
 // hashFile opens without blocking and refuses anything but a regular file, so
 // a pipe put into a bundle cannot hang its verification.
-func hashFile(p string) (string, error) { return sumFile(p, sha256.New()) }
-
-func sumFile(p string, h hash.Hash) (string, error) {
+func hashFile(p string) (string, error) {
 	f, err := os.OpenFile(p, os.O_RDONLY|syscall.O_NONBLOCK, 0) //nolint:gosec // this binary, or an artifact of the bundle being sealed
 	if err != nil {
 		return "", err
@@ -1146,6 +1238,7 @@ func sumFile(p string, h hash.Hash) (string, error) {
 	} else if !fi.Mode().IsRegular() {
 		return "", fmt.Errorf("%s: not a regular file", p)
 	}
+	h := sha256.New()
 	if _, err := io.Copy(h, bufio.NewReader(f)); err != nil {
 		return "", err
 	}

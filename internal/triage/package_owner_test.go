@@ -10,6 +10,8 @@ import (
 	"slices"
 	"strings"
 	"testing"
+
+	"github.com/seolcu/hostveil-triage/internal/platform/platformtest"
 )
 
 // packageOwnersOf collects a bundle from a host with these setuid programs, whose
@@ -37,6 +39,7 @@ func packageOwnersOf(t *testing.T, tool, script string, programs ...string) (dir
 		}
 	}
 	t.Setenv("PATH", bin+":/usr/bin:/bin")
+	t.Setenv("HOSTROOT", root) // for a script that changes the host meanwhile
 	dir = filepath.Join(t.TempDir(), "bundle")
 	m, err := Collect(context.Background(), Options{Out: dir, Root: root, Runner: onlyTool{name: tool}})
 	if err != nil {
@@ -250,14 +253,124 @@ func TestADivertedPackagedProgramIsNotReported(t *testing.T) {
 	}
 }
 
-// Checksums that could not be read do not show whose file it is.
-func TestAFailedChecksumQueryIsNotAnAnswer(t *testing.T) {
+// A diverted file that cannot be compared is a gap: it is neither the package's
+// nor an intruder's. The files after it are still judged.
+func TestADivertedFileThatCannotBeComparedHidesNoOther(t *testing.T) {
+	const moved, backdoor = "/usr/bin/su.distrib", "/usr/bin/zz"
+	sums := checksums("util-linux", emptySum+"  usr/bin/su\\n")
+	owned := diverted("local diversion", "/usr/bin/su", moved, "util-linux")
+	during := func(change string) string {
+		return `case $1$2 in -S/usr/bin/su) f=$HOSTROOT` + moved + "; " + change + " ;; esac\n"
+	}
+	for name, tc := range map[string]struct{ script, why string }{
+		"its checksums fail":    {owned + "case $1 in --control-show) echo 'dpkg-query: error: x' >&2; exit 2 ;; esac\n", "dpkg-query: error: x"},
+		"its checksums are cut": {owned + "case $1 in --control-show) echo '" + otherSum + "  usr/bin/su'; kill -9 $$ ;; esac\n", "signal: killed"},
+		"it is too large":       {during("truncate -s 300M $f") + owned + sums, "larger than"},
+		"it becomes a pipe":     {during("rm $f; mkfifo $f") + owned + sums, "not a regular file"},
+		"it becomes a link":     {during("rm $f; ln -s /dev/zero $f") + owned + sums, "symbolic links"},
+		"it is gone":            {during("rm $f") + owned + sums, "no such file"},
+		"it cannot be read":     {during("chmod 4111 $f") + owned + sums, "permission denied"},
+		"dpkg says neither":     {"case $2 in " + moved + ") echo 'something else'; exit 0 ;; esac\n", "neither a package nor a diversion"},
+	} {
+		if name == "it cannot be read" && os.Geteuid() == 0 {
+			continue // root reads it
+		}
+		dir, owners, failed := packageOwnersOf(t, "dpkg", tc.script+dpkgNone, moved, backdoor)
+		if want := map[string]string{backdoor: "-"}; !maps.Equal(owners, want) {
+			t.Errorf("%s: owners = %q", name, owners)
+		}
+		if !strings.HasPrefix(failed, moved+": ") || !strings.Contains(failed, tc.why) {
+			t.Errorf("%s: error = %q", name, failed)
+		}
+		res, _, err := Analyze(dir)
+		if err != nil {
+			t.Fatal(err)
+		}
+		if verdicts(res)["integrity.setuid-unpackaged"] != Compromise {
+			t.Errorf("%s: indicators = %+v", name, res.Indicators)
+		}
+	}
+}
+
+// Another package that has the path can still show whose file it is.
+func TestOneUnreadableChecksumListDoesNotHideAMatch(t *testing.T) {
 	const moved = "/usr/bin/su.distrib"
-	script := diverted("local diversion", "/usr/bin/su", moved, "util-linux") +
-		"case $1 in --control-show) echo 'dpkg-query: error: x' >&2; exit 2 ;; esac\n" + dpkgNone
-	_, owners, failed := packageOwnersOf(t, "dpkg", script, moved)
-	if len(owners) != 0 || !strings.Contains(failed, "stopped at "+moved+": ") {
+	script := diverted("local diversion", "/usr/bin/su", moved, "broken, util-linux") + checksums("util-linux", emptySum+"  usr/bin/su\\n") +
+		"case $1 in --control-show) exit 2 ;; esac\n"
+	_, owners, failed := packageOwnersOf(t, "dpkg", script+dpkgNone, moved)
+	if owners[moved] != "local diversion from" || failed != "" {
 		t.Errorf("owners = %q, error = %q", owners, failed)
+	}
+}
+
+// divertedHost answers for files that diversions moved, all from /usr/bin/su,
+// and calls asked for each request for checksums.
+type divertedHost struct {
+	onlyTool
+	asked func()
+}
+
+func (r divertedHost) RunStderr(_ context.Context, name string, args ...string) (stdout, stderr []byte, cut bool, err error) {
+	p := args[len(args)-1]
+	switch {
+	case name == "dpkg-query":
+		r.asked()
+		return []byte(emptySum + "  usr/bin/su\n"), nil, false, nil
+	case p == "/usr/bin/su":
+		return []byte("util-linux: /usr/bin/su\n"), nil, false, nil
+	case strings.HasPrefix(p, "/srv/moved"):
+		return []byte("local diversion from: /usr/bin/su\nlocal diversion to: " + p + "\n"), nil, false, nil
+	}
+	return nil, []byte("dpkg-query: no path found matching pattern " + p + "\n"), false, platformtest.ExitStatus(1)
+}
+
+// divertedCollector is a collector on such a host, with these setuid programs.
+func divertedCollector(t *testing.T, asked func(), programs ...string) *collector {
+	t.Helper()
+	t.Setenv("PATH", t.TempDir())
+	if err := os.WriteFile(filepath.Join(os.Getenv("PATH"), "dpkg"), []byte("#!/bin/sh\n"), 0o700); err != nil {
+		t.Fatal(err)
+	}
+	h := newFakeHost(t)
+	for _, p := range programs {
+		h.write(p, "")
+		if err := os.Chmod(filepath.Join(h.root, p), os.ModeSetuid|0o755); err != nil {
+			t.Fatal(err)
+		}
+	}
+	c := containerCollector(t, nil)
+	c.opts.Root, c.opts.Runner = h.root, divertedHost{onlyTool{name: "dpkg"}, asked}
+	return c
+}
+
+func TestCancellingEndsTheComparisonOfDivertedFiles(t *testing.T) {
+	ctx, cancel := context.WithCancel(context.Background())
+	c := divertedCollector(t, cancel, "/srv/moved1", "/srv/zz")
+	c.packageOwners(ctx, 2, []string{"/srv/moved1", "/srv/zz"})
+	if a := c.artifacts[len(c.artifacts)-1]; a.Size != 0 || a.Error != "stopped at /srv/moved1: context canceled" {
+		t.Errorf("artifact = %+v", a)
+	}
+}
+
+// Many diverted files share one allowance of time, and one request for the
+// checksums of their package.
+func TestDivertedFilesShareTheirTime(t *testing.T) {
+	asked := 0
+	paths := []string{"/srv/moved1", "/srv/moved2", "/srv/zz"}
+	c := divertedCollector(t, func() { asked++ }, paths...)
+	c.packageOwners(context.Background(), 2, paths)
+	if a := c.artifacts[len(c.artifacts)-1]; a.Error != "" || asked != 1 {
+		t.Errorf("asked %d times, artifact = %+v", asked, a)
+	}
+	c.divertedTime = maxDivertedTime
+	c.packageOwners(context.Background(), 2, paths)
+	a := c.artifacts[len(c.artifacts)-1]
+	data, err := os.ReadFile(filepath.Join(c.out, a.Path))
+	if err != nil {
+		t.Fatal(err)
+	}
+	if string(data) != "/srv/zz\t-\n" || strings.Count(a.Error, "took too long") != 2 {
+		t.Errorf("owners = %q, error = %q", data, a.Error)
 	}
 }
 
