@@ -2,7 +2,9 @@ package triage
 
 import (
 	"bufio"
+	"bytes"
 	"context"
+	"crypto/md5" //nolint:gosec // G501: the checksum dpkg records
 	"crypto/sha256"
 	"encoding/hex"
 	"errors"
@@ -12,6 +14,8 @@ import (
 	"os"
 	"path"
 	"path/filepath"
+	"regexp"
+	"slices"
 	"sort"
 	"strconv"
 	"strings"
@@ -64,6 +68,9 @@ type collector struct {
 	seq       int
 	artifacts []Artifact
 	psAt      time.Time // when ps was started; see procExe
+
+	divertedTime time.Duration       // spent in movedByDiversion
+	checksums    map[string]dpkgSums // by package; see dpkgChecksums
 }
 
 // Collect gathers the evidence bundle. It returns the manifest it wrote.
@@ -837,52 +844,323 @@ func (c *collector) packageOwners(ctx context.Context, phase int, paths []string
 		c.record(a, nil)
 		return
 	}
-	ask := func(p string) (string, error) {
-		if tool[0] == "dpkg" {
-			p = dpkgLiteral.Replace(p)
-		}
-		cctx, cancel := context.WithTimeout(ctx, time.Minute)
-		defer cancel()
-		out, stderr, cut, err := c.opts.Runner.RunStderr(cctx, tool[0], append(tool[1:], p)...)
-		if isNotOwned(tool[0], p, out, stderr, cut, err) {
-			return "-", nil
-		}
-		if err != nil {
-			return "", err
-		}
-		owner := strings.TrimSpace(string(out))
-		if owner == "" {
-			return "-", nil
-		}
-		if tool[0] == "dpkg" {
-			owner, _, _ = strings.Cut(owner, ":")
-		}
-		return owner, nil
+	owner := c.rpmOwner
+	if tool[0] == "dpkg" {
+		owner = c.dpkgOwner
 	}
 	var b strings.Builder
+	var missed []string
 	seen := map[string]bool{}
 	for _, p := range paths {
 		if seen[p] {
 			continue
 		}
 		seen[p] = true
-		owner, err := ask(p)
+		name, err := owner(ctx, p)
+		// One file without an answer must not hide the ones after it.
+		var none noAnswer
+		if errors.As(err, &none) {
+			missed = append(missed, oneLine(p)+": "+oneLine(err.Error()))
+			continue
+		}
 		if err != nil {
-			a.Error = "stopped at " + p + ": " + err.Error()
+			missed = append([]string{"stopped at " + oneLine(p) + ": " + Printable(err.Error())}, missed...)
 			break
 		}
-		// On a merged-/usr system dpkg still records many files under the
-		// path the package shipped them at, such as /bin.
-		if alias := unmergedPath(p); owner == "-" && alias != "" {
-			owner, err = ask(alias)
-			if err != nil {
-				a.Error = "stopped at " + p + ": " + err.Error()
-				break
+		if name == "" {
+			name = "-"
+		}
+		fmt.Fprintf(&b, "%s\t%s\n", field(p), name)
+	}
+	a.Error = summarize(missed)
+	c.record(a, []byte(b.String()))
+}
+
+// noAnswer is why the owner of one file is unknown, where the package manager
+// still answers for others.
+type noAnswer string
+
+func (e noAnswer) Error() string { return string(e) }
+
+func (c *collector) askPackages(ctx context.Context, argv ...string) (out, stderr []byte, cut bool, err error) {
+	cctx, cancel := context.WithTimeout(ctx, time.Minute)
+	defer cancel()
+	return c.opts.Runner.RunStderr(cctx, argv[0], argv[1:]...)
+}
+
+// rpmOwner returns the package that owns p, or "" for none.
+func (c *collector) rpmOwner(ctx context.Context, p string) (string, error) {
+	ask := func(p string) (string, error) {
+		out, stderr, _, err := c.askPackages(ctx, "rpm", "-qf", p)
+		if isNotOwned("rpm", p, out, stderr, false, err) {
+			return "", nil
+		}
+		if err == nil {
+			return strings.TrimSpace(string(out)), nil
+		}
+		if why := rpmCannotFind(p, stderr, err); why != "" {
+			return "", noAnswer("rpm could not find it when asked for its owner: " + why)
+		}
+		return "", err
+	}
+	owner, err := ask(p)
+	if alias := unmergedPath(p); owner == "" && err == nil && alias != "" {
+		owner, err = ask(alias)
+		// p itself was there and has no owner.
+		var none noAnswer
+		if errors.As(err, &none) {
+			return "", nil
+		}
+	}
+	return owner, err
+}
+
+// rpmCannotFind returns the reason in rpm's answer that it could not look at p,
+// which is the last thing it writes, or "" for any other failure.
+func rpmCannotFind(p string, stderr []byte, err error) string {
+	if code, exited := platform.ExitCode(err); !exited || code != 1 {
+		return ""
+	}
+	answer := "error: file " + p + ": "
+	i := strings.LastIndex(string(stderr), answer)
+	if i < 0 {
+		return ""
+	}
+	why, ended := strings.CutSuffix(string(stderr[i+len(answer):]), "\n")
+	if !ended || strings.Contains(why, "\n") {
+		return ""
+	}
+	return why
+}
+
+// dpkgOwner returns what dpkg -S names as the owner of p, or "" when no package
+// has it. A diversion is not an owner: anyone can add one for any path. It is
+// returned only for a path a package has, or for the file it moved away.
+func (c *collector) dpkgOwner(ctx context.Context, p string) (string, error) {
+	found, err := c.dpkgSearch(ctx, p)
+	if err != nil {
+		return "", err
+	}
+	// On a merged-/usr system dpkg still records many files under the
+	// path the package shipped them at, such as /bin.
+	if alias := unmergedPath(p); found.packages == "" && alias != "" {
+		other, err := c.dpkgSearch(ctx, alias)
+		if err != nil {
+			return "", err
+		}
+		found.packages = other.packages
+		if found.diversion == "" {
+			found.diversion, found.from = other.diversion, other.from
+		}
+	}
+	if found.packages == "" && found.from != "" {
+		if moved, err := c.movedByDiversion(ctx, p, found.from); err != nil || !moved {
+			return "", err
+		}
+		return found.diversion, nil
+	}
+	if found.packages != "" && found.diversion != "" {
+		return found.diversion, nil
+	}
+	owner, _, _ := strings.Cut(found.packages, ":")
+	return owner, nil
+}
+
+// dpkgFound is an answer of dpkg -S about one path.
+type dpkgFound struct {
+	packages  string // "libc6:arm64, libc6:armhf", "" for none
+	diversion string // "local diversion from" or "diversion by dash from"
+	from      string // the path whose file a diversion moves to this one
+}
+
+// dpkgPackages matches the packages in front of a path. A diversion's line has
+// a space without a comma there, whatever package name it was added under.
+var dpkgPackages = regexp.MustCompile(`^[^\s:,]+(:[^\s:,]+)?(, [^\s:,]+(:[^\s:,]+)?)*$`)
+
+func (c *collector) dpkgSearch(ctx context.Context, p string) (dpkgFound, error) {
+	var f dpkgFound
+	pattern := dpkgLiteral.Replace(p)
+	out, stderr, cut, err := c.askPackages(ctx, "dpkg", "-S", pattern)
+	if isNotOwned("dpkg", pattern, out, stderr, cut, err) {
+		return f, nil
+	}
+	if err != nil {
+		return f, err
+	}
+	last := ""
+	for _, l := range strings.Split(string(out), "\n") {
+		if names, ok := strings.CutSuffix(l, ": "+p); ok && dpkgPackages.MatchString(names) {
+			f.packages = names
+		} else if strings.HasPrefix(l, "local diversion ") || strings.HasPrefix(l, "diversion by ") {
+			if f.diversion == "" {
+				label, _, _ := strings.Cut(l, ":")
+				f.diversion = Printable(label)
+			}
+			// The line before has the same start and names the other path.
+			if start, ok := strings.CutSuffix(l, " to: "+p); ok {
+				f.from, _ = strings.CutPrefix(last, start+" from: ")
+				if f.from == last {
+					f.from = ""
+				}
 			}
 		}
-		fmt.Fprintf(&b, "%s\t%s\n", field(p), owner)
+		last = l
 	}
-	c.record(a, []byte(b.String()))
+	if f == (dpkgFound{}) && len(bytes.TrimSpace(out)) > 0 {
+		return f, noAnswer("dpkg gave an answer that names neither a package nor a diversion")
+	}
+	return f, nil
+}
+
+// Bounds on comparing the setuid files that diversions name: the size of one, far
+// above any packaged setuid program, and the time for all of them together.
+const (
+	maxDivertedFile = 256 << 20
+	maxDivertedTime = 2 * time.Minute
+)
+
+// movedByDiversion reports whether p is the file a package has at from, kept
+// under another name by a diversion. A file it cannot compare has no answer,
+// which leaves the ones after it to be asked for.
+func (c *collector) movedByDiversion(ctx context.Context, p, from string) (bool, error) {
+	start := c.opts.Now()
+	defer func() { c.divertedTime += c.opts.Now().Sub(start) }()
+	cctx, cancel := context.WithTimeout(ctx, maxDivertedTime-c.divertedTime)
+	defer cancel()
+	moved, err := c.compareDiverted(cctx, p, from)
+	switch {
+	case err == nil:
+		return moved, nil
+	case ctx.Err() != nil:
+		return false, ctx.Err()
+	case cctx.Err() != nil:
+		return false, noAnswer("comparing the files that diversions moved took too long")
+	}
+	return false, err
+}
+
+// compareDiverted does so by the checksum the package recorded, because
+// dpkg --verify says nothing about a diverted file. dpkg does not record that a
+// program was setuid, so a setuid copy of any packaged program also passes.
+func (c *collector) compareDiverted(ctx context.Context, p, from string) (bool, error) {
+	info, err := os.Lstat(c.host(p))
+	if err != nil {
+		return false, noAnswer(reason(err))
+	}
+	var recorded []string
+	var unread error
+	for _, name := range []string{from, unmergedPath(from), "/usr" + from} {
+		if name == "" {
+			continue
+		}
+		found, err := c.dpkgSearch(ctx, name)
+		if err != nil {
+			return false, err
+		}
+		if found.packages == "" {
+			continue
+		}
+		if info.Mode()&fs.ModeSetuid == 0 {
+			return true, nil
+		}
+		for _, pkg := range strings.Split(found.packages, ", ") {
+			sums, err := c.dpkgChecksums(ctx, pkg)
+			if err != nil {
+				unread = noAnswer("the checksums of " + pkg + " could not be read: " + err.Error())
+			}
+			for _, l := range strings.Split(sums, "\n") {
+				if sum, path, ok := strings.Cut(l, "  "); ok && dpkgPath(path) == dpkgPath(name) {
+					recorded = append(recorded, sum)
+				}
+			}
+		}
+	}
+	if len(recorded) > 0 {
+		sum, err := md5File(ctx, c.host(p), maxDivertedFile)
+		if err != nil {
+			return false, noAnswer(reason(err))
+		}
+		if slices.Contains(recorded, sum) {
+			return true, nil
+		}
+	}
+	return false, unread
+}
+
+// dpkgPath is a path as dpkg compares it: a package can write /usr/bin/su in its
+// md5sums as usr/bin/su, ./usr/bin/su or /usr/bin/su.
+func dpkgPath(p string) string {
+	for strings.HasPrefix(p, "/") || strings.HasPrefix(p, "./") {
+		p = p[1:]
+	}
+	return strings.TrimSuffix(p, "/")
+}
+
+// dpkgSums is the md5sums file of a package, and why it may lack lines.
+type dpkgSums struct {
+	text string
+	err  error
+}
+
+// dpkgChecksums returns the md5sums file of an installed package, or "" when it
+// has none. dpkg writes one for every package that does not bring its own. Each
+// package is asked for once, so one that hangs costs its timeout once.
+func (c *collector) dpkgChecksums(ctx context.Context, pkg string) (string, error) {
+	if s, ok := c.checksums[pkg]; ok {
+		return s.text, s.err
+	}
+	out, stderr, _, err := c.askPackages(ctx, "dpkg-query", "--control-show", pkg, "md5sums")
+	if code, _ := platform.ExitCode(err); code == 2 && strings.HasSuffix(string(stderr), "control file 'md5sums' does not exist\n") {
+		err = nil
+	}
+	s := dpkgSums{text: string(out), err: err}
+	if c.checksums == nil {
+		c.checksums = map[string]dpkgSums{}
+	}
+	c.checksums[pkg] = s
+	return s.text, s.err
+}
+
+// md5File returns the checksum dpkg records for a file. It opens like hashFile,
+// and stops at limit and when ctx ends.
+func md5File(ctx context.Context, p string, limit int64) (string, error) {
+	f, err := os.OpenFile(p, os.O_RDONLY|syscall.O_NOFOLLOW|syscall.O_NONBLOCK, 0) //nolint:gosec // a setuid file of the host, only read
+	if err != nil {
+		return "", err
+	}
+	defer func() { _ = f.Close() }()
+	fi, err := f.Stat()
+	if err != nil {
+		return "", err
+	}
+	if !fi.Mode().IsRegular() {
+		return "", errors.New("not a regular file")
+	}
+	if fi.Size() > limit {
+		return "", errTooLarge
+	}
+	h := md5.New() //nolint:gosec // G401: the checksum dpkg records
+	n, err := io.Copy(h, io.LimitReader(ctxReader{ctx, f}, limit+1))
+	if err != nil {
+		return "", err
+	}
+	if n > limit {
+		return "", errTooLarge
+	}
+	return hex.EncodeToString(h.Sum(nil)), nil
+}
+
+// ctxReader ends a long read when its context does.
+type ctxReader struct {
+	ctx context.Context
+	r   io.Reader
+}
+
+func (c ctxReader) Read(b []byte) (int, error) {
+	if err := c.ctx.Err(); err != nil {
+		return 0, err
+	}
+	return c.r.Read(b)
 }
 
 // dpkgLiteral escapes the wildcards of dpkg -S. Without it a file named
@@ -897,9 +1175,8 @@ func isNotOwned(tool, p string, out, stderr []byte, cut bool, err error) bool {
 	if err != nil && (!exited || code != 1) {
 		return false
 	}
-	if tool == "rpm" {
-		answer := "file " + p + " is not owned by any package\n"
-		return strings.HasSuffix(string(out), answer) || strings.HasSuffix(string(stderr), answer)
+	if tool == "rpm" { // a notice, which rpm writes to stdout and errors to stderr
+		return strings.HasSuffix(string(out), "file "+p+" is not owned by any package\n")
 	}
 	// dpkg warns of every missing file list first, which can push the answer past
 	// what is kept. It exits with 1 only for this answer, and with 2 on an error.
